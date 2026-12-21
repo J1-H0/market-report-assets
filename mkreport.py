@@ -200,7 +200,12 @@ def tiles_of(items, per_row=None):
     return out
 
 
-def bars(items):
+def sector_unit(item, market="us"):
+    """섹터 등락 단위. 국내장은 상대강도라 %p, 미국장은 등락률이라 %. 항목에 unit이 있으면 그것을 쓴다."""
+    return item.get("unit") or ("%p" if market == "kr" else "%")
+
+
+def bars(items, market="us"):
     """섹터 중앙축 막대. 폭 = max(1, |chg| / max|chg| * 118)px."""
     vals = [abs(s["chg"]) for s in items if s.get("chg") is not None]
     top = max(vals) if vals else 0.0
@@ -210,7 +215,7 @@ def bars(items):
         px = 0 if (chg is None or top == 0) else max(1, int(round(abs(chg) / top * BAR_MAX_PX)))
         out.append({
             "NAME": s.get("name", ""),
-            "CHG": fmt_chg(chg),
+            "CHG": fmt_chg(chg, sector_unit(s, market)),
             "COLOR": color_of(chg),
             "BAR_PX": px,
             "PAD_PX": max(0, BAR_MAX_PX - px),
@@ -631,7 +636,7 @@ def build(s):
     ctx["KEY_POINTS"] = [{"N": str(i + 1), "TEXT": t}
                          for i, t in enumerate(s.get("key_points") or [])]
 
-    ctx["SECTORS"] = bars(s.get("sectors") or [])
+    ctx["SECTORS"] = bars(s.get("sectors") or [], market)
 
     mh, mr = table(s.get("movers") or {})
     ctx["MOVERS_HEAD"], ctx["MOVERS_ROWS"] = mh, mr
@@ -710,7 +715,7 @@ def plain(s, ctx):
     add("")
     add("── 2. {} ──".format(s.get("section2_title", "")))
     for x in (s.get("sectors") or []):
-        add("{}  {}".format(x.get("name", ""), fmt_chg(x.get("chg"))))
+        add("{}  {}".format(x.get("name", ""), fmt_chg(x.get("chg"), sector_unit(x, s.get("market", "us")))))
     if s.get("sector_note"):
         add("")
         add(s["sector_note"])
