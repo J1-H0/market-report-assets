@@ -205,10 +205,11 @@ def sector_unit(item, market="us"):
     return item.get("unit") or ("%p" if market == "kr" else "%")
 
 
-def bars(items, market="us"):
-    """섹터 중앙축 막대. 폭 = max(1, |chg| / max|chg| * 118)px."""
-    vals = [abs(s["chg"]) for s in items if s.get("chg") is not None]
-    top = max(vals) if vals else 0.0
+def bars(items, market="us", top=None):
+    """섹터 중앙축 막대. 폭 = max(1, |chg| / max|chg| * 118)px. top을 주면 그 눈금을 쓴다."""
+    if top is None:
+        vals = [abs(s["chg"]) for s in items if s.get("chg") is not None]
+        top = max(vals) if vals else 0.0
     out = []
     for s in items:
         chg = s.get("chg")
@@ -216,6 +217,7 @@ def bars(items, market="us"):
         out.append({
             "NAME": s.get("name", ""),
             "CHG": fmt_chg(chg, sector_unit(s, market)),
+            "RAW": "({})".format(fmt_chg(s["raw"], "%")) if s.get("raw") is not None else "",
             "COLOR": color_of(chg),
             "BAR_PX": px,
             "PAD_PX": max(0, BAR_MAX_PX - px),
@@ -455,6 +457,7 @@ def gate(s):
         blocks.append("제목·키포인트에 추측성 표현: {}".format(", ".join(w.strip() for w in hit)))
     # 5) 뉴스 발행일·중복
     blocks += news_issues(s)
+    blocks += news_source_issues(s)
     # 6) 미확보 슬롯 언급 / 내부 사정 노출 / 최상급 근거
     blocks += null_topic_leak(s)
     blocks += internal_leak(s)
@@ -590,8 +593,367 @@ def news_issues(s):
     return out
 
 
+# ── 발행 장부 (2026-12-23) ────────────────────────────────────────────────
+# 직전 발행분 레벨을 장부(ledger.json)에 남기고, '전일 대비'는 코드가 그 레벨로 계산한다.
+# LLM은 당일 레벨만 채운다. 장부는 미국·국내 두 시장이 한 파일을 이어 쓴다.
+# 루틴이 Drive 장부 폴더의 가장 최근 파일을 내려받아 --prev로 넘기고,
+# 초안을 만든 뒤 출력 폴더의 ledger.json을 새 파일로 올린다.
+LEDGER_KEEP = 30                         # 장부에 남기는 최근 회차 수(두 시장 합)
+LEDGER_MAX_GAP_DAYS = 6                  # 직전 회차가 이보다 오래되면 연쇄 계산을 건너뛴다
+DERIVED_LABELS = ("원/달러", "WTI")       # 등락률을 코드 값으로 덮어쓰는 타일
+CHECK_TOL = {"%": 0.06, "bp": 0.6}       # 표기 반올림 허용치
+FX_GAP_WARN_PCT = 0.30                   # 같은 날 미국·국내 메일 원/달러 차이 경고선
+FLOW_RESIDUAL_WARN = 3000                # 외국인+기관+개인 합 경고선(억원)
+FLOW_LABELS = ("외국인", "기관", "개인")
+
+
+def num(v):
+    """'1,336.81' '$84.52' '5.011%' '+16bp' '11.3조' -> float. 못 읽으면 None."""
+    if v is None:
+        return None
+    if isinstance(v, (int, float)):
+        return float(v)
+    m = re.search(r"[-+]?\d[\d,]*(?:\.\d+)?", str(v))
+    if not m:
+        return None
+    try:
+        return float(m.group(0).replace(",", ""))
+    except ValueError:
+        return None
+
+
+def load_ledger(path):
+    if not path or not os.path.exists(path):
+        return None
+    with open(path, encoding="utf-8-sig") as f:
+        led = json.load(f)
+    if isinstance(led, dict) and "entries" not in led:   # 한 회차만 담긴 파일도 받는다
+        led = {"entries": [led]}
+    return led
+
+
+def _entry_date(e):
+    try:
+        return datetime.strptime(str(e.get("date")), "%Y-%m-%d").date()
+    except Exception:
+        return None
+
+
+def prev_entry(led, s):
+    """대상일보다 앞선 가장 최근 회차. 같은 날 재실행이면 그날 것은 건너뛴다."""
+    td = _target_date(s)
+    if not led or not td:
+        return None
+    cands = [e for e in led.get("entries", []) if e.get("market") == s.get("market")
+             and _entry_date(e) and _entry_date(e) < td]
+    return max(cands, key=_entry_date) if cands else None
+
+
+def same_day_entry(led, s, market=None):
+    td = _target_date(s)
+    if not led or not td:
+        return None
+    for e in led.get("entries", []):
+        if _entry_date(e) == td and (market is None or e.get("market") == market):
+            return e
+    return None
+
+
+def levels_of(s):
+    out = {}
+    for it in all_slot_items(s):
+        lab = str(it.get("label", ""))
+        v = num(it.get("value"))
+        if lab and v is not None and lab not in out:
+            out[lab] = {"v": v, "chg": it.get("chg"), "unit": it.get("unit", "%")}
+    return out
+
+
+def _spread_bp(s):
+    """2s10s를 10년물·2년물 레벨로 계산한다(bp)."""
+    t10 = _find(s.get("tiles"), "10년물") or _find(s.get("rate_tiles"), "10년물")
+    t2 = _find(s.get("rate_tiles"), "2년물")
+    a, b = num(t10 and t10.get("value")), num(t2 and t2.get("value"))
+    if a is None or b is None:
+        return None
+    return round((a - b) * 100, 1)
+
+
+def fg_of(s):
+    t = _find(s.get("tiles"), "Fear&Greed", "F&G")
+    return num(t.get("value")) if t else None
+
+
+def _expected_chg(cur, prev, unit):
+    if cur is None or prev is None:
+        return None
+    if unit == "bp":
+        return round((cur - prev) * 100, 1)
+    if prev == 0:
+        return None
+    return round((cur / prev - 1) * 100, 2)
+
+
+def _prose_parts(s):
+    """판단 문장 전체(요약·키포인트·매크로·관전·공부섹터)."""
+    parts = [s.get("headline", ""), s.get("subtitle", ""), s.get("summary_prose", ""),
+             s.get("sector_note", ""), s.get("cons_note", "")]
+    parts += list(s.get("key_points") or [])
+    parts += [r.get("v", "") for r in (s.get("macro_rows") or [])]
+    parts += ["{} {}".format(r.get("a", ""), r.get("b", "")) for r in (s.get("map_rows") or [])]
+    dd = s.get("deep_dive") or {}
+    parts += [dd.get("prose", "")] + [r.get("v", "") for r in (dd.get("rows") or [])]
+    return [p for p in parts if p]
+
+
+OTHER_SUBJECTS = ("코스피", "코스닥", "S&P", "나스닥", "다우", "SOX", "반도체", "업종", "엑슨", "XLE")
+PROSE_KEYS = {"원/달러": ("원/달러", "환율"), "WTI": ("WTI", "유가")}
+
+
+def prose_pct_after(text, keys, window=30):
+    """키워드 뒤 window자 안의 첫 'n.nn%' 값들(절대값)."""
+    out = []
+    for k in keys:
+        for m in re.finditer(re.escape(k), text):
+            seg = text[m.end():m.end() + window].split("\n")[0]
+            p = re.search(r"([-+]?\d+(?:\.\d+)?)\s*%", seg)
+            if not p or "%p" in seg[p.start():p.end() + 1]:
+                continue
+            if any(w in seg[:p.start()] for w in OTHER_SUBJECTS):   # 다른 지표의 %
+                continue
+            out.append(abs(float(p.group(1))))
+    return out
+
+
+def apply_ledger(s, led, cross=None):
+    """장부로 회차·전일 대비를 계산해 slots를 고치고, 연쇄 검사 사유를 돌려준다.
+
+    반환: (notes, blocks, warns)
+    """
+    notes, blocks, warns = [], [], []
+    if led is None:
+        if not s.get("issue_no"):
+            warns.append("장부 없음: 회차 번호 미표기, 전일 대비 연쇄 검사 건너뜀")
+        else:
+            warns.append("장부 없음: 전일 대비 연쇄 검사 건너뜀")
+        return notes, blocks, warns
+
+    td = _target_date(s)
+    if not td:
+        warns.append("slots에 date(YYYY-MM-DD)가 없어 장부를 쓸 수 없음")
+        return notes, blocks, warns
+
+    prev = prev_entry(led, s)
+    today = same_day_entry(led, s, s.get("market"))
+
+    # 1) 회차 번호: 같은 날 재실행이면 그 번호, 아니면 직전 +1
+    want = None
+    if today and today.get("issue_no"):
+        want = int(today["issue_no"])
+    elif prev and prev.get("issue_no"):
+        want = int(prev["issue_no"]) + 1
+    if want is not None:
+        given = s.get("issue_no")
+        if str(given or "") != str(want):
+            notes.append("회차 번호: {} -> {} (장부)".format(given if given else "공란", want))
+        s["issue_no"] = want
+
+    if not prev:
+        warns.append("장부에 직전 회차 없음: 전일 대비 연쇄 검사 건너뜀")
+        return notes, blocks, warns
+    gap = (td - _entry_date(prev)).days
+    if gap > LEDGER_MAX_GAP_DAYS:
+        warns.append("직전 회차가 {}일 전({}): 전일 대비 연쇄 검사 건너뜀".format(gap, prev.get("date")))
+        return notes, blocks, warns
+
+    plev = prev.get("levels") or {}
+    text = "\n".join(_prose_parts(s))
+
+    # 2) 타일 등락률: 원/달러·WTI는 코드 값으로 덮어쓰고, 나머지는 대조만 한다
+    for it in all_slot_items(s):
+        lab = str(it.get("label", ""))
+        unit = it.get("unit", "%")
+        if it.get("nodir") or lab not in plev or unit not in CHECK_TOL or "2s10s" in lab:
+            continue
+        exp = _expected_chg(num(it.get("value")), plev[lab].get("v"), unit)
+        if exp is None:
+            continue
+        got = it.get("chg")
+        off = got is None or abs(float(got) - exp) > CHECK_TOL[unit]
+        if any(d in lab for d in DERIVED_LABELS):
+            if off:
+                notes.append("{} 전일 대비: {} -> {:+.2f}{} (장부 {} {} 기준)".format(
+                    lab, got, exp, unit, prev.get("date"), plev[lab].get("v")))
+            it["chg"] = exp
+            # 본문에 고치기 전 값이 남았는지
+            keys = next((v for k, v in PROSE_KEYS.items() if k in lab), ())
+            tol = CHECK_TOL[unit] if it.get("digits", 2) >= 2 else 0.06
+            bad = sorted({p for p in prose_pct_after(text, keys) if abs(p - abs(exp)) > tol})
+            if bad:
+                blocks.append("본문 {} 등락 {}%가 코드 계산 {:+.2f}%와 다름(직전 회차 {} 대비): 고쳐 쓸 것".format(
+                    lab, ", ".join("{:g}".format(b) for b in bad), exp, plev[lab].get("v")))
+        elif off:
+            sign_flip = got is not None and exp * float(got) < 0 and abs(exp) > CHECK_TOL[unit]
+            msg = "{} 전일 대비 {}{}가 직전 회차 레벨({} {}) 기준 {:+.2f}{}와 다름".format(
+                lab, got, unit, prev.get("date"), plev[lab].get("v"), exp, unit)
+            (blocks if sign_flip else warns).append(msg + (" (부호 반대)" if sign_flip else ""))
+
+    # 3) Fear&Greed '전일' 값
+    pfg = prev.get("fg")
+    if pfg is not None:
+        for m in re.finditer(r"(?:Fear&Greed|F&G|공포·탐욕)[^\n]{0,40}?(?:전일|직전 거래일|전 거래일)\s*(\d{1,3})", text):
+            if int(m.group(1)) != int(pfg):
+                blocks.append("Fear&Greed 전일 값 {}이 직전 회차({}) {}과 다름".format(
+                    m.group(1), prev.get("date"), int(pfg)))
+        s["_fg_prev"] = int(pfg)
+
+    # 4) 2s10s: 레벨은 10년물-2년물로 코드가 계산
+    sp = _spread_bp(s)
+    if sp is not None:
+        t = _find(s.get("rate_tiles"), "2s10s")
+        psp = prev.get("s2s10")
+        if t is not None:
+            newv = "{:+.0f}bp".format(sp) if abs(sp - round(sp)) < 0.05 else "{:+.1f}bp".format(sp)
+            newc = round(sp - psp, 1) if psp is not None else t.get("chg")
+            if (t.get("value"), t.get("chg")) != (newv, newc):
+                notes.append("2s10s: {} {} -> {} {} (10년물-2년물)".format(
+                    t.get("value"), t.get("chg"), newv, newc))
+            t["value"], t["chg"], t["unit"] = newv, newc, "bp"
+        for m in re.finditer(r"2s10s[^\n]{0,20}?([-+]?\d+(?:\.\d+)?)\s*bp", text):
+            if abs(float(m.group(1)) - sp) > 0.6:
+                blocks.append("본문 2s10s {}bp가 10년물-2년물 {:+.1f}bp와 다름".format(m.group(1), sp))
+
+    # 5) 같은 날 반대편 메일과 원/달러 차이
+    if cross:
+        other = same_day_entry(cross, s, "kr" if s.get("market") == "us" else "us")
+        mine = _find(s.get("tiles"), "원/달러")
+        if other and mine and num(mine.get("value")) and "원/달러" in (other.get("levels") or {}):
+            a, b = num(mine.get("value")), other["levels"]["원/달러"]["v"]
+            gap_pct = abs(a / b - 1) * 100
+            if gap_pct > FX_GAP_WARN_PCT:
+                warns.append("같은 날 원/달러 {} vs {} 메일 {} ({:.2f}% 차이): 기준 시점 표기 확인".format(
+                    mine.get("value"), other.get("market"), "{:,.2f}".format(b), gap_pct))
+
+    return notes, list(dict.fromkeys(blocks)), list(dict.fromkeys(warns))
+
+
+def flow_checks(s):
+    """국내 수급 3주체: 합 잔차, 100억 단위 반올림 의심."""
+    warns = []
+    if s.get("market") != "kr":
+        return warns
+    vals = {}
+    for lab in FLOW_LABELS:
+        t = _find(s.get("tiles"), lab)
+        if t and t.get("chg") is not None:
+            vals[lab] = float(t["chg"])
+    if len(vals) == 3:
+        res = sum(vals.values())
+        if abs(res) > FLOW_RESIDUAL_WARN:
+            warns.append("수급 3주체 합 {:+,.0f}억원: 기타법인이 반대로 {:,.0f}억원을 해야 성립, 출처 확인".format(
+                res, abs(res)))
+    rounded = [k for k, v in vals.items() if abs(v) >= 1000 and v % 100 == 0]
+    if len(rounded) >= 2:
+        warns.append("수급 100억 단위 딱 떨어짐({}): 추정치 의심, 원자료 확인".format(", ".join(rounded)))
+    return warns
+
+
+def ledger_entry(s):
+    e = {"market": s.get("market", "us"), "date": s.get("date"),
+         "issue_no": s.get("issue_no") or None, "levels": levels_of(s)}
+    fg = fg_of(s)
+    if fg is not None:
+        e["fg"] = fg
+    sp = _spread_bp(s)
+    if sp is not None:
+        e["s2s10"] = sp
+    return e
+
+
+def write_ledger(led, s, path):
+    entries = [e for e in (led or {}).get("entries", [])
+               if not (e.get("market") == s.get("market") and e.get("date") == s.get("date"))]
+    entries.append(ledger_entry(s))
+    entries.sort(key=lambda e: (str(e.get("date")), str(e.get("market"))))
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump({"entries": entries[-LEDGER_KEEP:]}, f, ensure_ascii=False, indent=1)
+
+
+# ── 뉴스 출처 (2026-12-23) ────────────────────────────────────────────────
+NEWS_DOMAINS = (
+    # 해외
+    "reuters.com", "bloomberg.com", "bnnbloomberg.ca", "cnbc.com", "wsj.com", "ft.com",
+    "marketwatch.com", "apnews.com", "barrons.com", "investing.com", "finance.yahoo.com",
+    "nasdaq.com", "nytimes.com", "axios.com", "economist.com", "nikkei.com", "asia.nikkei.com",
+    # 국내
+    "yna.co.kr", "yonhapnewstv.co.kr", "hankyung.com", "mk.co.kr", "edaily.co.kr", "mt.co.kr",
+    "news.mt.co.kr", "sedaily.com", "chosun.com", "joongang.co.kr", "donga.com", "hani.co.kr",
+    "khan.co.kr", "newsis.com", "news1.kr", "etnews.com", "thebell.co.kr", "asiae.co.kr",
+    "heraldcorp.com", "fnnews.com", "ajunews.com", "inews24.com", "zdnet.co.kr", "ddaily.co.kr",
+    "thelec.kr", "dt.co.kr", "einfomax.co.kr", "hankookilbo.com", "kmib.co.kr", "seoul.co.kr",
+    "munhwa.com", "kbs.co.kr", "imbc.com", "sbs.co.kr", "ytn.co.kr", "mbn.co.kr", "wowtv.co.kr",
+    "newspim.com", "bizwatch.co.kr",
+)
+HANGUL_RE = re.compile(r"[가-힣]")
+
+
+def _domain(url):
+    m = re.match(r"https?://([^/?#]+)", str(url or ""))
+    host = (m.group(1) if m else "").lower().split(":")[0]
+    return host[4:] if host.startswith("www.") else host
+
+
+def news_source_issues(s):
+    out = []
+    for n in s.get("news") or []:
+        title, host = str(n.get("title", "")), _domain(n.get("url"))
+        if host and not any(host == d or host.endswith("." + d) for d in NEWS_DOMAINS):
+            out.append("뉴스 출처 목록 밖({}): {} → 빼거나 주요 매체 기사로 바꿀 것".format(host, title[:24]))
+        if title and not HANGUL_RE.search(title):
+            out.append("뉴스 제목을 한국어로 옮겨 적을 것: {}".format(title[:30]))
+    return out
+
+
+SECTOR_MARKETS = (("코스피", "코스피 업종"), ("코스닥", "코스닥 업종"))
+
+
+def sector_groups(items, market):
+    """국내장 업종은 시장별로 나눈다. 이름 앞 '코스피 '/'코스닥 ' 또는 mkt 필드로 구분."""
+    if market != "kr":
+        return [{"GROUP": "", "IF_GROUP": False, "SECTORS": bars(items, market)}]
+    groups = {k: [] for k, _ in SECTOR_MARKETS}
+    rest = []
+    for it in items:
+        name, mk = str(it.get("name", "")), it.get("mkt")
+        for k, _ in SECTOR_MARKETS:
+            if mk == k or name.startswith(k + " "):
+                groups[k].append(dict(it, name=name[len(k) + 1:] if name.startswith(k + " ") else name))
+                break
+        else:
+            rest.append(it)
+    if not any(groups.values()):
+        return [{"GROUP": "", "IF_GROUP": False, "SECTORS": bars(items, market)}]
+    # 막대 길이는 두 시장 공통 눈금으로 그린다
+    vals = [abs(x["chg"]) for x in items if x.get("chg") is not None]
+    top = max(vals) if vals else 0.0
+    out = []
+    for k, head in SECTOR_MARKETS:
+        if groups[k]:
+            out.append({"GROUP": head, "IF_GROUP": True, "SECTORS": bars(groups[k], market, top=top)})
+    if rest:
+        out.append({"GROUP": "기타", "IF_GROUP": True, "SECTORS": bars(rest, market, top=top)})
+    return out
+
+
+def clean_footer(footer):
+    """독자용 푸터에서 MISSING·GATE 같은 내부 문구를 뺀다(게이트 결과는 표준출력에만)."""
+    parts = [p.strip() for p in re.split(r"\s·\s", footer or "")]
+    keep = [p for p in parts if p and "MISSING" not in p and "GATE" not in p and "{MISSING}" not in p]
+    return " · ".join(keep)
+
+
 # ── slots.json -> 템플릿 컨텍스트 ─────────────────────────────────────────
-def build(s):
+def build(s, led=None, cross=None):
     market = s.get("market", "us")
     ctx = dict(BANDS.get(market, BANDS["us"]))
 
@@ -599,6 +961,8 @@ def build(s):
     n = sync_us10y(s)                       # A-3: 10년물 한 슬롯
     if n:
         notes.append(n)
+    l_notes, l_blocks, l_warns = apply_ledger(s, led, cross)   # 장부: 회차·전일 대비
+    notes += l_notes
     notes += normalize_deep_rows(s)         # 공부섹터 라벨: 근거 / 트리거 / 포인트
     dropped = drop_upside_less_rows(s)      # C-1: 현재가 없는 컨센서스 행 제외
     if dropped:
@@ -608,6 +972,7 @@ def build(s):
         "REPORT_KIND": "미국장" if market == "us" else "국내장",
         "DATE_LABEL": s.get("date_label", ""),
         "ISSUE_NO": s.get("issue_no", ""),
+        "IF_ISSUE_NO": bool(s.get("issue_no")),
         "HEADLINE": s.get("headline", ""),
         "SUBTITLE": s.get("subtitle", ""),
         "SUMMARY_PROSE": s.get("summary_prose", ""),
@@ -636,7 +1001,7 @@ def build(s):
     ctx["KEY_POINTS"] = [{"N": str(i + 1), "TEXT": t}
                          for i, t in enumerate(s.get("key_points") or [])]
 
-    ctx["SECTORS"] = bars(s.get("sectors") or [], market)
+    ctx["SECTOR_GROUPS"] = sector_groups(s.get("sectors") or [], market)
 
     mh, mr = table(s.get("movers") or {})
     ctx["MOVERS_HEAD"], ctx["MOVERS_ROWS"] = mh, mr
@@ -679,11 +1044,11 @@ def build(s):
     ctx["DEEP_ROWS"] = [{"K": r.get("k", ""), "V": r.get("v", "")} for r in (dd.get("rows") or [])]
 
     status, blocks, warns = gate(s)
-    footer = s.get("footer_status", "")
-    footer = footer.replace("{MISSING}", str(count_missing(s)))
-    if "GATE" not in footer:
-        footer = "{} · GATE {}".format(footer.rstrip(" ·"), status).lstrip(" ·").strip()
-    ctx["FOOTER_STATUS"] = footer
+    blocks = l_blocks + blocks
+    warns = l_warns + warns + flow_checks(s)
+    status = "PASS" if not blocks else "HOLD"
+    ctx["IF_MISSING"] = count_missing(s) > 0
+    ctx["FOOTER_STATUS"] = clean_footer(s.get("footer_status", ""))   # 게이트 결과는 표준출력에만
     return ctx, status, blocks, warns, notes
 
 
@@ -692,7 +1057,7 @@ def plain(s, ctx):
     L = []
     add = L.append
     add("[{} 마감] {}".format(ctx["REPORT_KIND"], s.get("headline", "")))
-    add(s.get("date_label", ""))
+    add(s.get("date_label", "") + (" · No.{}".format(s["issue_no"]) if s.get("issue_no") else ""))
     add(s.get("subtitle", ""))
     add("")
     add("── 지수 ──")
@@ -714,8 +1079,11 @@ def plain(s, ctx):
         add(" / ".join(parts))
     add("")
     add("── 2. {} ──".format(s.get("section2_title", "")))
-    for x in (s.get("sectors") or []):
-        add("{}  {}".format(x.get("name", ""), fmt_chg(x.get("chg"), sector_unit(x, s.get("market", "us")))))
+    for g in sector_groups(s.get("sectors") or [], s.get("market", "us")):
+        if g["GROUP"]:
+            add("[{}]".format(g["GROUP"]))
+        for x in g["SECTORS"]:
+            add("{}  {} {}".format(x["NAME"], x["CHG"], x["RAW"]).rstrip())
     if s.get("sector_note"):
         add("")
         add(s["sector_note"])
@@ -745,7 +1113,8 @@ def plain(s, ctx):
     for r in (dd.get("rows") or []):
         add("{}: {}".format(r.get("k", ""), r.get("v", "")))
     add("")
-    add(ctx["FOOTER_STATUS"])
+    if ctx["FOOTER_STATUS"]:
+        add(ctx["FOOTER_STATUS"])
     add("투자 판단의 참고 자료이며 투자 권유가 아닙니다.")
     return "\n".join(L)
 
@@ -784,7 +1153,7 @@ TEMPLATE = r"""<!doctype html>
   <table role="presentation" width="100%" cellpadding="0" cellspacing="0">
     <tr>
       <td style="font-size:11.5px; letter-spacing:0.08em; color:#c7d3dc;">DAILY MARKET WRAP · {{MARKET_TAG}}</td>
-      <td align="right" style="font-size:11.5px; letter-spacing:0.08em; color:#c7d3dc;">{{DATE_LABEL}} · No.{{ISSUE_NO}}</td>
+      <td align="right" style="font-size:11.5px; letter-spacing:0.08em; color:#c7d3dc;">{{DATE_LABEL}}{{#IF_ISSUE_NO}} · No.{{ISSUE_NO}}{{/IF_ISSUE_NO}}</td>
     </tr>
     <tr><td colspan="2" style="padding-top:10px; font-size:24px; font-weight:900; line-height:1.35; letter-spacing:-0.01em; color:#ffffff;">{{HEADLINE}}</td></tr>
     <tr><td colspan="2" style="padding-top:8px; font-size:13px; color:#dbe4ea;">{{SUBTITLE}}</td></tr>
@@ -852,6 +1221,8 @@ TEMPLATE = r"""<!doctype html>
 <!-- ===== 2. 섹터·종목 ===== -->
 <div style="font-size:15.5px; font-weight:700; color:{{BAND}}; border-bottom:2px solid {{BAND}}; padding-bottom:4px; margin-bottom:10px;">2. {{SECTION2_TITLE}}</div>
 {{#IF_SECTOR_NOTE_TOP}}<div style="font-size:12px; color:#6b6963; margin-bottom:4px;">{{SECTOR_NOTE_TOP}}</div>{{/IF_SECTOR_NOTE_TOP}}
+{{#SECTOR_GROUPS}}
+{{#IF_GROUP}}<div style="font-size:12.5px; font-weight:700; color:{{BAND}}; margin:6px 0 2px;">{{GROUP}}</div>{{/IF_GROUP}}
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="font-size:13px; margin-bottom:6px;">
   {{#SECTORS}}
   <tr>
@@ -859,10 +1230,11 @@ TEMPLATE = r"""<!doctype html>
     <td width="118" style="padding:2px 0;">{{#IF_NEG}}<table role="presentation" width="118" cellpadding="0" cellspacing="0" style="border-collapse:collapse;"><tr>{{#IF_PAD}}<td width="{{PAD_PX}}" style="font-size:0; line-height:0;">&nbsp;</td>{{/IF_PAD}}<td bgcolor="{{COLOR}}" width="{{BAR_PX}}" height="11" style="background-color:{{COLOR}}; font-size:0; line-height:0;">&nbsp;</td></tr></table>{{/IF_NEG}}</td>
     <td width="1" bgcolor="{{BAND}}" height="13" style="background-color:{{BAND}}; padding:0; font-size:0; line-height:0;">&nbsp;</td>
     <td width="118" style="padding:2px 0;">{{#IF_POS}}<table role="presentation" width="118" cellpadding="0" cellspacing="0" style="border-collapse:collapse;"><tr><td bgcolor="{{COLOR}}" width="{{BAR_PX}}" height="11" style="background-color:{{COLOR}}; font-size:0; line-height:0;">&nbsp;</td>{{#IF_PAD}}<td width="{{PAD_PX}}" style="font-size:0; line-height:0;">&nbsp;</td>{{/IF_PAD}}</tr></table>{{/IF_POS}}</td>
-    <td align="right" style="padding:2px 0 2px 8px; color:{{COLOR}};">{{CHG}}</td>
+    <td align="right" style="padding:2px 0 2px 8px; color:{{COLOR}};">{{CHG}}{{#RAW}} <span style="color:#8a877f; font-size:11.5px;">{{RAW}}</span>{{/RAW}}</td>
   </tr>
   {{/SECTORS}}
 </table>
+{{/SECTOR_GROUPS}}
 <div style="font-size:11.5px; color:#6b6963; border-top:1px solid #d5dbe2; padding-top:4px; margin-bottom:10px;">{{SECTOR_FOOTNOTE}}</div>
 
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse; font-size:13.5px; margin-bottom:10px;">
@@ -1018,21 +1390,30 @@ TEMPLATE = r"""<!doctype html>
 
 
 def main():
-    args = [a for a in sys.argv[1:] if not a.startswith("--")]
-    flags = {a for a in sys.argv[1:] if a.startswith("--")}
+    argv, opts, args, flags = sys.argv[1:], {}, [], set()
+    i = 0
+    while i < len(argv):                     # --prev 파일, --cross 파일, 그 밖의 --플래그
+        a = argv[i]
+        if a in ("--prev", "--cross") and i + 1 < len(argv):
+            opts[a], i = argv[i + 1], i + 2
+            continue
+        (flags.add(a) if a.startswith("--") else args.append(a))
+        i += 1
 
     if "--dump-template" in flags:           # template_email.html 재생성용
         sys.stdout.write(TEMPLATE)
         return 0
     if not args:
-        sys.stderr.write("usage: mkreport.py slots.json [outdir]\n")
+        sys.stderr.write("usage: mkreport.py slots.json [outdir] [--prev ledger.json] [--cross ledger.json]\n")
         return 2
 
     with open(args[0], encoding="utf-8-sig") as f:
         slots = json.load(f)
     outdir = args[1] if len(args) > 1 else "."
 
-    ctx, status, blocks, warns, notes = build(slots)
+    led = load_ledger(opts.get("--prev"))
+    cross = load_ledger(opts.get("--cross")) if opts.get("--cross") else led   # 한 파일이면 같은 장부
+    ctx, status, blocks, warns, notes = build(slots, led, cross)
     body_html = render(TEMPLATE, ctx)
     body_txt = plain(slots, ctx)
 
@@ -1055,6 +1436,10 @@ def main():
     print("LEGACY_BACKGROUND_SHORTHAND: {}".format(bad_bg))
     print("WROTE: {}/body.html {} bytes, {}/body.txt {} bytes".format(
         outdir, len(body_html.encode("utf-8")), outdir, len(body_txt.encode("utf-8"))))
+    if slots.get("date"):
+        write_ledger(led, slots, os.path.join(outdir, "ledger.json"))
+        print("LEDGER: {}/ledger.json No.{} (초안을 만든 뒤에만 장부를 올릴 것)".format(
+            outdir, slots.get("issue_no") or "-"))
     if status == "HOLD":
         print("초안을 만들지 말 것. BLOCK 사유를 고쳐 slots.json을 다시 쓰고 재실행한다.")
         return 3
