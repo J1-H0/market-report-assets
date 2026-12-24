@@ -117,6 +117,45 @@ SECTION_RE = re.compile(r"\{\{#([A-Z0-9_]+)\}\}(.*?)\{\{/\1\}\}", re.S)
 VAR_RE = re.compile(r"\{\{([A-Z0-9_]+)\}\}")
 
 
+# ── 긴 본문 문단 나누기 (2026-12-24 문단판) ───────────────────────────────
+#   문장·숫자는 그대로 두고 보이는 문단만 나눈다. 게이트·장부는 원문(slots)을 그대로 읽는다.
+#   - 본문에 줄바꿈이 있으면 그 줄바꿈을 문단 경계로 쓴다(문장 나누기는 하지 않는다).
+#   - 없으면 '…다.' 뒤 공백에서 문장을 나누고, 문장 하나를 한 문단으로 둔다.
+#     단, PARA_MIN 글자보다 짧은 문장이 이어지면 한 문단으로 묶는다.
+PARA_MIN = 90
+PARA_GAP = "10px"                           # 문단 사이 간격(마지막 문단은 원래 여백)
+SENT_SPLIT_RE = re.compile(r"(?<=다\.)\s+(?=\S)")
+
+
+def paragraphs(text):
+    t = (text or "").strip()
+    if not t:
+        return []
+    if "\n" in t:
+        return [re.sub(r"\s+", " ", x).strip() for x in re.split(r"\n+", t) if x.strip()]
+    out = []
+    for x in (y.strip() for y in SENT_SPLIT_RE.split(t)):
+        if not x:
+            continue
+        if out and len(out[-1]) < PARA_MIN and len(x) < PARA_MIN:
+            out[-1] += " " + x
+        else:
+            out.append(x)
+    return out
+
+
+def para_html(text, style, last_margin):
+    ps = paragraphs(text) or [""]
+    n = len(ps)
+    return "".join('<p style="margin:0 0 {} 0; {}">{}</p>'.format(
+        last_margin if i == n - 1 else PARA_GAP, style, html.escape(p, quote=True))
+        for i, p in enumerate(ps))
+
+
+def plain_paras(text):
+    return "\n\n".join(paragraphs(text))
+
+
 def render(tpl, ctx):
     def section(m):
         name, inner = m.group(1), m.group(2)
@@ -1684,6 +1723,14 @@ def clean_footer(footer):
 
 
 # ── slots.json -> 템플릿 컨텍스트 ─────────────────────────────────────────
+PARA_SLOTS = [
+    ("SUMMARY_PROSE", "10px", "font-size:14.5px; line-height:1.75; text-align:justify;"),
+    ("SECTOR_NOTE", "22px", "font-size:13.5px; line-height:1.7; color:#3d3b37;"),
+    ("CONS_NOTE", "22px", "font-size:13.5px; line-height:1.7; color:#3d3b37;"),
+    ("DEEP_PROSE", "10px", "font-size:14px; line-height:1.75; text-align:justify;"),
+]
+
+
 def build(s, led=None, cross=None):
     market = s.get("market", "us")
     ctx = dict(BANDS.get(market, BANDS["us"]))
@@ -1787,6 +1834,8 @@ def build(s, led=None, cross=None):
     status = "PASS" if not blocks else "HOLD"
     ctx["IF_MISSING"] = count_missing(s) > 0
     ctx["FOOTER_STATUS"] = clean_footer(s.get("footer_status", ""))   # 게이트 결과는 표준출력에만
+    for k, m, st in PARA_SLOTS:               # 문단판: 긴 본문 문단 나누기
+        ctx["RAW_{}_PARAS".format(k)] = para_html(ctx.get(k, ""), st, m)
     return ctx, status, blocks, warns, notes
 
 
@@ -1812,7 +1861,7 @@ def plain(s, ctx):
         for r in ctx["YR_ROWS"]:
             add(plain_result_row(r))
     add("")
-    add(s.get("summary_prose", ""))
+    add(plain_paras(s.get("summary_prose", "")))
     for c in ctx.get("CARRY") or []:          # B안: 인계 재료
         add(c["TEXT"])
     if s.get("aux"):
@@ -1837,7 +1886,7 @@ def plain(s, ctx):
             add("{} {}: {}".format(c[0], c[1], c[2]).replace("  ", " "))
     if s.get("sector_note"):
         add("")
-        add(s["sector_note"])
+        add(plain_paras(s["sector_note"]))
     add("")
     add("── 3. 매크로 · 컨센서스 ──")
     for r in (s.get("macro_rows") or []):
@@ -1849,7 +1898,7 @@ def plain(s, ctx):
             add(plain_result_row(r))
     if s.get("cons_note"):
         add("")
-        add(s["cons_note"])
+        add(plain_paras(s["cons_note"]))
     add("")
     add("── 4. {} ──".format(s.get("section4_title", "")))
     if ctx.get("IF_FLOW_CALC"):              # B안: 수급 산술
@@ -1867,7 +1916,7 @@ def plain(s, ctx):
     dd = s.get("deep_dive") or {}
     add("")
     add("── 6. 공부섹터 — {} ──".format(dd.get("title", "")))
-    add(dd.get("prose", ""))
+    add(plain_paras(dd.get("prose", "")))
     for r in (dd.get("rows") or []):
         add("{}: {}".format(r.get("k", ""), r.get("v", "")))
     add("")
@@ -1985,7 +2034,7 @@ TEMPLATE = r"""<!doctype html>
   </tr>
   {{/YR_ROWS}}
 </table>{{/IF_YR}}
-<p style="margin:0 0 10px 0; font-size:14.5px; line-height:1.75; text-align:justify;">{{SUMMARY_PROSE}}</p>{{#IF_CARRY}}
+{{RAW_SUMMARY_PROSE_PARAS}}{{#IF_CARRY}}
 {{#CARRY}}<div style="font-size:11.5px; color:#6b6963; margin-bottom:6px;">{{TEXT}}</div>{{/CARRY}}{{/IF_CARRY}}
 {{#IF_AUX}}
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="table-layout:fixed; border-top:1px solid #d5dbe2; border-bottom:1px solid #d5dbe2; font-size:12.5px; margin-bottom:6px;">
@@ -2038,7 +2087,7 @@ TEMPLATE = r"""<!doctype html>
   </tr>
   {{/CAUSE_ROWS}}
 </table>
-{{/IF_CAUSES}}<p style="margin:0 0 22px 0; font-size:13.5px; line-height:1.7; color:#3d3b37;">{{SECTOR_NOTE}}</p>
+{{/IF_CAUSES}}{{RAW_SECTOR_NOTE_PARAS}}
 
 <!-- ===== 3. 매크로·컨센서스 ===== -->
 <div style="font-size:15.5px; font-weight:700; color:{{BAND}}; border-bottom:2px solid {{BAND}}; padding-bottom:4px; margin-bottom:10px;">3. 매크로 · 컨센서스</div>
@@ -2090,7 +2139,7 @@ TEMPLATE = r"""<!doctype html>
 </table>
 <div style="font-size:11.5px; color:#6b6963; margin-bottom:6px;">{{CONS_FOOTNOTE}}</div>
 {{/IF_CONS}}
-<p style="margin:0 0 22px 0; font-size:13.5px; line-height:1.7; color:#3d3b37;">{{CONS_NOTE}}</p>
+{{RAW_CONS_NOTE_PARAS}}
 
 <!-- ===== 4. 국내 read-through (미국장) / 수급·내일 관전 (국내장) ===== -->
 <div style="font-size:15.5px; font-weight:700; color:{{BAND}}; border-bottom:2px solid {{BAND}}; padding-bottom:4px; margin-bottom:10px;">4. {{SECTION4_TITLE}}</div>
@@ -2166,7 +2215,7 @@ TEMPLATE = r"""<!doctype html>
 
 <!-- ===== 6. 공부섹터 ===== -->
 <div style="font-size:15.5px; font-weight:700; color:{{BAND}}; border-bottom:2px solid {{BAND}}; padding-bottom:4px; margin-bottom:10px;">6. 공부섹터 — {{DEEP_TITLE}}</div>
-<p style="margin:0 0 10px 0; font-size:14px; line-height:1.75; text-align:justify;">{{DEEP_PROSE}}</p>
+{{RAW_DEEP_PROSE_PARAS}}
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse; font-size:13.5px; margin-bottom:22px;">
   {{#DEEP_ROWS}}
   <tr>

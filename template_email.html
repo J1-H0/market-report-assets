@@ -96,7 +96,7 @@
   </tr>
   {{/YR_ROWS}}
 </table>{{/IF_YR}}
-<p style="margin:0 0 10px 0; font-size:14.5px; line-height:1.75; text-align:justify;">{{SUMMARY_PROSE}}</p>{{#IF_CARRY}}
+{{RAW_SUMMARY_PROSE_PARAS}}{{#IF_CARRY}}
 {{#CARRY}}<div style="font-size:11.5px; color:#6b6963; margin-bottom:6px;">{{TEXT}}</div>{{/CARRY}}{{/IF_CARRY}}
 {{#IF_AUX}}
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="table-layout:fixed; border-top:1px solid #d5dbe2; border-bottom:1px solid #d5dbe2; font-size:12.5px; margin-bottom:6px;">
@@ -149,7 +149,7 @@
   </tr>
   {{/CAUSE_ROWS}}
 </table>
-{{/IF_CAUSES}}<p style="margin:0 0 22px 0; font-size:13.5px; line-height:1.7; color:#3d3b37;">{{SECTOR_NOTE}}</p>
+{{/IF_CAUSES}}{{RAW_SECTOR_NOTE_PARAS}}
 
 <!-- ===== 3. 매크로·컨센서스 ===== -->
 <div style="font-size:15.5px; font-weight:700; color:{{BAND}}; border-bottom:2px solid {{BAND}}; padding-bottom:4px; margin-bottom:10px;">3. 매크로 · 컨센서스</div>
@@ -201,7 +201,7 @@
 </table>
 <div style="font-size:11.5px; color:#6b6963; margin-bottom:6px;">{{CONS_FOOTNOTE}}</div>
 {{/IF_CONS}}
-<p style="margin:0 0 22px 0; font-size:13.5px; line-height:1.7; color:#3d3b37;">{{CONS_NOTE}}</p>
+{{RAW_CONS_NOTE_PARAS}}
 
 <!-- ===== 4. 국내 read-through (미국장) / 수급·내일 관전 (국내장) ===== -->
 <div style="font-size:15.5px; font-weight:700; color:{{BAND}}; border-bottom:2px solid {{BAND}}; padding-bottom:4px; margin-bottom:10px;">4. {{SECTION4_TITLE}}</div>
@@ -277,7 +277,7 @@
 
 <!-- ===== 6. 공부섹터 ===== -->
 <div style="font-size:15.5px; font-weight:700; color:{{BAND}}; border-bottom:2px solid {{BAND}}; padding-bottom:4px; margin-bottom:10px;">6. 공부섹터 — {{DEEP_TITLE}}</div>
-<p style="margin:0 0 10px 0; font-size:14px; line-height:1.75; text-align:justify;">{{DEEP_PROSE}}</p>
+{{RAW_DEEP_PROSE_PARAS}}
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse; font-size:13.5px; margin-bottom:22px;">
   {{#DEEP_ROWS}}
   <tr>
