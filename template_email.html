@@ -84,8 +84,20 @@
     </tr></table>
     {{/KEY_POINTS}}
   </td></tr>
-</table>
-<p style="margin:0 0 10px 0; font-size:14.5px; line-height:1.75; text-align:justify;">{{SUMMARY_PROSE}}</p>
+</table>{{#IF_YR}}
+<div style="font-size:12.5px; font-weight:700; color:{{BAND}}; margin:6px 0 2px;">어제 일정 결과</div>
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse; font-size:12.5px; margin-bottom:10px;">
+  <tr bgcolor="{{BAND_TINT}}" style="background-color:{{BAND_TINT}};">
+    {{#YR_HEAD}}<th align="{{ALIGN}}" bgcolor="{{BAND_TINT}}" style="background-color:{{BAND_TINT}}; padding:6px 8px; color:{{BAND}}; font-weight:700;">{{TEXT}}</th>{{/YR_HEAD}}
+  </tr>
+  {{#YR_ROWS}}
+  <tr>
+    {{#CELLS}}<td align="{{ALIGN}}" style="padding:4px 8px; color:{{COLOR}}; border-bottom:1px solid #e3e6ea;">{{TEXT}}</td>{{/CELLS}}
+  </tr>
+  {{/YR_ROWS}}
+</table>{{/IF_YR}}
+<p style="margin:0 0 10px 0; font-size:14.5px; line-height:1.75; text-align:justify;">{{SUMMARY_PROSE}}</p>{{#IF_CARRY}}
+{{#CARRY}}<div style="font-size:11.5px; color:#6b6963; margin-bottom:6px;">{{TEXT}}</div>{{/CARRY}}{{/IF_CARRY}}
 {{#IF_AUX}}
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="table-layout:fixed; border-top:1px solid #d5dbe2; border-bottom:1px solid #d5dbe2; font-size:12.5px; margin-bottom:6px;">
   <tr>
@@ -126,7 +138,18 @@
   </tr>
   {{/MOVERS_ROWS}}
 </table>
-<p style="margin:0 0 22px 0; font-size:13.5px; line-height:1.7; color:#3d3b37;">{{SECTOR_NOTE}}</p>
+{{#IF_CAUSES}}<div style="font-size:12.5px; font-weight:700; color:{{BAND}}; margin:6px 0 2px;">큰 등락 원인</div>
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse; font-size:13.5px; margin-bottom:10px;">
+  <tr bgcolor="{{BAND_TINT}}" style="background-color:{{BAND_TINT}};">
+    {{#CAUSE_HEAD}}<th align="{{ALIGN}}" bgcolor="{{BAND_TINT}}" style="background-color:{{BAND_TINT}}; padding:6px 8px; color:{{BAND}}; font-weight:700;">{{TEXT}}</th>{{/CAUSE_HEAD}}
+  </tr>
+  {{#CAUSE_ROWS}}
+  <tr>
+    {{#CELLS}}<td align="{{ALIGN}}" style="padding:4px 8px; color:{{COLOR}}; border-bottom:1px solid #e3e6ea;">{{TEXT}}</td>{{/CELLS}}
+  </tr>
+  {{/CAUSE_ROWS}}
+</table>
+{{/IF_CAUSES}}<p style="margin:0 0 22px 0; font-size:13.5px; line-height:1.7; color:#3d3b37;">{{SECTOR_NOTE}}</p>
 
 <!-- ===== 3. 매크로·컨센서스 ===== -->
 <div style="font-size:15.5px; font-weight:700; color:{{BAND}}; border-bottom:2px solid {{BAND}}; padding-bottom:4px; margin-bottom:10px;">3. 매크로 · 컨센서스</div>
@@ -153,7 +176,19 @@
   </tr>
   {{/MACRO_ROWS}}
 </table>
-{{#IF_CONS}}
+{{#IF_SURP}}<div style="font-size:12.5px; font-weight:700; color:{{BAND}}; margin:6px 0 2px;">예상 대비 결과</div>
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse; font-size:12.5px; margin-bottom:6px;">
+  <tr bgcolor="{{BAND_TINT}}" style="background-color:{{BAND_TINT}};">
+    {{#SURP_HEAD}}<th align="{{ALIGN}}" bgcolor="{{BAND_TINT}}" style="background-color:{{BAND_TINT}}; padding:6px 8px; color:{{BAND}}; font-weight:700;">{{TEXT}}</th>{{/SURP_HEAD}}
+  </tr>
+  {{#SURP_ROWS}}
+  <tr>
+    {{#CELLS}}<td align="{{ALIGN}}" style="padding:4px 8px; color:{{COLOR}}; border-bottom:1px solid #e3e6ea;">{{TEXT}}</td>{{/CELLS}}
+  </tr>
+  {{/SURP_ROWS}}
+</table>
+<div style="font-size:11.5px; color:#6b6963; margin-bottom:10px;">{{SURP_FOOTNOTE}}</div>
+{{/IF_SURP}}{{#IF_CONS}}
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse; font-size:12.5px; margin-bottom:6px;">
   <tr bgcolor="{{BAND_TINT}}" style="background-color:{{BAND_TINT}};">
     {{#CONS_HEAD}}<th align="{{ALIGN}}" bgcolor="{{BAND_TINT}}" style="background-color:{{BAND_TINT}}; padding:6px 8px; color:{{BAND}}; font-weight:700;">{{TEXT}}</th>{{/CONS_HEAD}}
@@ -197,7 +232,8 @@
   {{/FLOW_ROWS}}
 </table>
 <div style="font-size:11.5px; color:#6b6963; margin-bottom:10px;">{{FLOW_FOOTNOTE}}</div>
-{{/IF_S4_FLOW}}
+{{/IF_S4_FLOW}}{{#IF_FLOW_CALC}}
+<p style="margin:0 0 10px 0; font-size:13.5px; line-height:1.7; color:#3d3b37;">{{FLOW_CALC}}</p>{{/IF_FLOW_CALC}}
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse; font-size:13.5px; margin-bottom:6px;">
   <tr bgcolor="{{BAND_TINT}}" style="background-color:{{BAND_TINT}};">
     <th align="left" width="165" bgcolor="{{BAND_TINT}}" style="background-color:{{BAND_TINT}}; padding:6px 8px; color:{{BAND}}; font-weight:700;">{{MAP_HEAD_1}}</th>

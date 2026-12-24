@@ -25,6 +25,13 @@
 import sys, os, json, re, html
 from datetime import date, datetime, timedelta
 
+# ── 내용 품질 게이트 단계 (2026-12-23 B안) ────────────────────────────────
+#   "warn"  = [내용] 검사는 전부 WARN만 낸다(메일을 막지 않는다). 도입 첫 1~2주.
+#   "block" = 같은 검사 중 '승격 대상'이 BLOCK이 된다(종료 코드 3).
+#             '원인 미확인'·'결과 미확인'이라고 적은 칸은 block 단계에서도 통과한다.
+#             글자 맞춤으로 추정하는 검사(본문 속 종목·일정 누락·핵심어 이탈·인계)는 계속 WARN.
+CONTENT_GATE = "warn"
+
 # ── 팔레트 (지시서 §1-3 확정) ─────────────────────────────────────────────
 UP, DOWN, FLAT, NA = "#C8102E", "#1D5BB0", "#1E8449", "#8a877f"
 INK, MUTED = "#1a1a1a", "#6b6963"
@@ -321,6 +328,7 @@ def judgement_text(s):
     parts += [dd.get("title", ""), dd.get("prose", "")]
     for r in dd.get("rows") or []:
         parts += [r.get("k", ""), r.get("v", "")]
+    parts += content_judgement_parts(s)     # B안 새 슬롯(있을 때만)
     return " ".join(x for x in parts if x)
 
 
@@ -867,13 +875,29 @@ def ledger_entry(s):
     sp = _spread_bp(s)
     if sp is not None:
         e["s2s10"] = sp
+    e.update(content_ledger_fields(s))      # B안: trigger·calendar·key_catalysts·flows
     return e
 
 
-def write_ledger(led, s, path):
+def warn_records(warns):
+    """주간 요약이 셀 수 있도록 WARN 줄을 {kind, check, msg}로 남긴다.
+    kind: '내용'([내용] 검사) 또는 '기타'(장부·환율·수급·수집 실패). check: 사유 이름(메시지 앞부분)."""
+    recs = []
+    for w in warns or []:
+        kind, msg = ("내용", w[len("[내용] "):]) if w.startswith("[내용] ") else ("기타", w)
+        m = re.match(r"\s*([^:(']+)", msg)
+        check = re.sub(r"[+-]?\d[\d,.]*%?", "n", (m.group(1) if m else msg)).strip()[:40]
+        recs.append({"kind": kind, "check": check, "msg": msg[:200]})
+    return recs
+
+
+def write_ledger(led, s, path, warns=None):
     entries = [e for e in (led or {}).get("entries", [])
                if not (e.get("market") == s.get("market") and e.get("date") == s.get("date"))]
-    entries.append(ledger_entry(s))
+    e = ledger_entry(s)
+    e["content_gate"] = CONTENT_GATE
+    e["warns"] = warn_records(warns)
+    entries.append(e)
     entries.sort(key=lambda e: (str(e.get("date")), str(e.get("market"))))
     with open(path, "w", encoding="utf-8") as f:
         json.dump({"entries": entries[-LEDGER_KEEP:]}, f, ensure_ascii=False, indent=1)
@@ -912,6 +936,618 @@ def news_source_issues(s):
         if title and not HANGUL_RE.search(title):
             out.append("뉴스 제목을 한국어로 옮겨 적을 것: {}".format(title[:30]))
     return out
+
+
+# ── 내용 품질 (2026-12-23 B안) ────────────────────────────────────────────
+# 새 슬롯: catalysts · yesterday_results · trigger_check · surprise · carry_in · flow_insight
+#         (+ 장부용 trigger · key_catalysts)
+# 장부 필드: trigger · calendar · key_catalysts · flows
+# 검사 결과는 (승격 대상 여부, 문장) 쌍으로 모았다가 CONTENT_GATE에 따라 WARN/BLOCK으로 나눈다.
+CAUSE_INDEX_PCT = 1.5                    # 지수 ±1.5% 이상이면 원인 필수
+CAUSE_STOCK_PCT = 5.0                    # 종목 ±5% 이상이면 원인 필수
+CAUSE_STOCK_TOP = 3                      # 종목은 절댓값 상위 3개까지만
+UNCONFIRMED_CAUSE = "원인 미확인"
+UNCONFIRMED_RESULT = "결과 미확인"
+CAUSE_INDEX = {                           # 원인 필수 대상 지수(타일 라벨) -> catalysts target에서 받는 이름
+    "S&P 500": ("S&P 500", "S&P500", "S&P"),
+    "나스닥": ("나스닥", "NASDAQ", "Nasdaq"),
+    "다우존스": ("다우존스", "다우"),
+    "필라델피아 반도체": ("필라델피아 반도체", "SOX", "필라델피아반도체"),
+    "코스피": ("코스피", "KOSPI"),
+    "코스닥": ("코스닥", "KOSDAQ"),
+}
+# 원인 출처로 받는 곳: 뉴스 허용 목록 + 공시·의회·정부·발표 기관 원문 + 회사 보도자료
+CAUSE_EXTRA_DOMAINS = (
+    "dart.fss.or.kr", "kind.krx.co.kr", "krx.co.kr", "sec.gov", "congress.gov", "house.gov",
+    "senate.gov", "whitehouse.gov", "federalregister.gov", "bea.gov", "bls.gov", "census.gov",
+    "federalreserve.gov", "treasury.gov", "commerce.gov", "bis.gov", "ustr.gov", "fred.stlouisfed.org",
+    "customs.go.kr", "bok.or.kr", "motie.go.kr", "moef.go.kr", "fsc.go.kr", "korea.kr",
+    "prnewswire.com", "businesswire.com", "globenewswire.com",
+)
+CAUSE_IR_PREFIXES = ("investor.", "investors.", "ir.", "newsroom.")
+VERDICTS = ("상회", "부합", "하회", "판정 불가", UNCONFIRMED_RESULT, "발표 전", "연기", "취소", "확인")
+TRIGGER_VERDICTS = ("충족", "미충족", "이월", "판정 불가")
+SURPRISE_TOL_PCT = {"eps": 2.0, "revenue": 0.5}   # 실적: 예상 대비 상대 오차(%) 안이면 부합
+MACRO_TOL_PCT_UNIT = 0.1                 # %·%p 단위 지표: 0.1%p 안이면 부합(그 밖의 단위는 tol을 슬롯에 준다)
+NO_RESULT_WORDS = ("휴장", "폐장", "휴일", "만기")   # 결과를 보고할 대상이 아닌 일정
+CAL_STOP = {"미국", "한국", "국내", "중국", "일본", "유로존", "발표", "예정", "결과", "지표", "경제",
+            "증시", "한국시간", "동향", "전년비", "전월비", "연율", "ET", "KST", "PM", "AM"}
+OVERSEAS_EVENT_RE = re.compile(r"미국|유로|유럽|ECB|FOMC|연준|파월|영국|독일|캐나다|BOE")   # 한국시간 저녁 이후 발표
+LEDGER_CAL_MAX = 12                      # 장부에 남기는 일정 항목 수
+LEDGER_TEXT_MAX = 160                    # 장부 문자열 길이 상한
+
+
+def _cut(t, n=LEDGER_TEXT_MAX):
+    t = re.sub(r"\s+", " ", str(t or "")).strip()
+    return t if len(t) <= n else t[:n - 1] + "…"
+
+
+def _norm(t):
+    return re.sub(r"\s+", "", str(t or "")).lower()
+
+
+def _md(iso):
+    """'2026-12-21' -> '12/21'. 다른 형식이면 그대로."""
+    m = re.match(r"(\d{4})-(\d{2})-(\d{2})$", str(iso or "").strip())
+    return "{}/{}".format(m.group(2), m.group(3)) if m else str(iso or "")
+
+
+def _cal_date(d, td):
+    """'12/23(수)'·'12/23'·'2026-12-23' -> date. 연도는 대상일 기준(12월↔1월 넘김 보정)."""
+    d = str(d or "").strip()
+    m = re.match(r"(\d{4})-(\d{1,2})-(\d{1,2})", d)
+    try:
+        if m:
+            return date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        m = re.match(r"(\d{1,2})/(\d{1,2})", d)
+        if not m or not td:
+            return None
+        mm, dd = int(m.group(1)), int(m.group(2))
+        year = td.year + (1 if (td.month == 12 and mm == 1) else -1 if (td.month == 1 and mm == 12) else 0)
+        return date(year, mm, dd)
+    except ValueError:
+        return None
+
+
+def _strong_tokens(t):
+    toks = set(re.findall(r"[A-Za-z]{2,}|[가-힣]{2,}", str(t or "")))
+    return {x for x in toks if x not in CAL_STOP and x.upper() not in CAL_STOP}
+
+
+def _as_list(v):
+    if v is None:
+        return []
+    return list(v) if isinstance(v, list) else [v]
+
+
+def _blank(v):
+    return v is None or str(v).strip() in ("", MISSING)
+
+
+def _is_unconfirmed(c):
+    return UNCONFIRMED_CAUSE in str(c.get("status") or "") or UNCONFIRMED_CAUSE in str(c.get("cause") or "")
+
+
+def _cause_host_ok(url):
+    host = _domain(url)
+    if not host:
+        return True
+    if any(host == d or host.endswith("." + d) for d in NEWS_DOMAINS + CAUSE_EXTRA_DOMAINS):
+        return True
+    return host.startswith(CAUSE_IR_PREFIXES)
+
+
+def content_judgement_parts(s):
+    """새 슬롯 중 '판단'이 들어가는 글(게이트 단어 검사 대상). 슬롯이 없으면 빈 목록."""
+    parts = []
+    for c in _as_list(s.get("catalysts")):
+        if isinstance(c, dict):
+            parts += [str(c.get("cause") or ""), str(c.get("sector_cause") or "")]
+    tc = s.get("trigger_check")
+    if isinstance(tc, dict):
+        parts.append(str(tc.get("evidence") or ""))
+    for c in _as_list(s.get("carry_in")):
+        if isinstance(c, dict):
+            parts += [str(c.get("item") or ""), str(c.get("status_now") or "")]
+    return [p for p in parts if p]
+
+
+# ── 판정 계산 (surprise · yesterday_results) ───────────────────────────────
+def judge_row(r, missing_word):
+    """실제·예상으로 판정을 계산한다. 반환 (판정, 표시용 꼬리, 계산했는지)."""
+    a_raw, e_raw = r.get("actual"), r.get("expected")
+    if _blank(a_raw) or str(a_raw).strip() == "발표 전":
+        v = "발표 전" if str(a_raw or "").strip() == "발표 전" else missing_word
+        given = str(r.get("verdict") or "").strip()
+        if given in ("연기", "취소"):
+            v = given
+        return v, "", True
+    a, e = num(a_raw), num(e_raw)
+    if a is None or e is None or _blank(e_raw) or "미확인" in str(e_raw):
+        return "판정 불가", "", True
+    metric = str(r.get("metric") or "").lower()
+    if str(r.get("kind") or "") == "earnings" or metric in SURPRISE_TOL_PCT:
+        if e == 0:
+            return "판정 불가", "", True
+        tol = SURPRISE_TOL_PCT.get(metric, SURPRISE_TOL_PCT["eps"])
+        rel = (a / e - 1) * 100
+        v = "부합" if abs(rel) <= tol else ("상회" if rel > 0 else "하회")
+        return v, "({:+.1f}%)".format(rel), True
+    tol = r.get("tol")
+    if tol is None:
+        unit = str(r.get("unit") or "")
+        if "%" in unit or "%" in str(a_raw):
+            tol = MACRO_TOL_PCT_UNIT
+    if tol is None:                        # 단위 한 칸을 모르면 슬롯 판정을 그대로 둔다
+        given = str(r.get("verdict") or "").strip()
+        return (given if given in VERDICTS else "판정 불가"), "", False
+    diff = a - e
+    v = "부합" if abs(diff) <= float(tol) + 1e-9 else ("상회" if diff > 0 else "하회")
+    return v, "", True
+
+
+def apply_verdicts(rows, label, missing_word):
+    notes = []
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        v, tail, computed = judge_row(r, missing_word)
+        given = str(r.get("verdict") or "").strip()
+        if computed and given and given.split("(")[0] != v:
+            notes.append("{} 판정 교체: '{}' {} -> {} (실제 {} · 예상 {})".format(
+                label, r.get("item") or r.get("event"), given, v, r.get("actual"), r.get("expected")))
+        r["_verdict"] = v + tail
+    return notes
+
+
+def prepare_content(s):
+    """렌더 전에 새 슬롯을 다듬는다. 슬롯이 없으면 아무것도 바꾸지 않는다."""
+    notes = []
+    if s.get("surprise"):
+        notes += apply_verdicts(_as_list(s["surprise"]), "예상 대비", "판정 불가")
+    if s.get("yesterday_results"):
+        notes += apply_verdicts(_as_list(s["yesterday_results"]), "어제 일정 결과", UNCONFIRMED_RESULT)
+    tc = s.get("trigger_check")
+    if isinstance(tc, dict) and tc:
+        dd = s.setdefault("deep_dive", {})
+        rows = dd.setdefault("rows", [])
+        if any(str(r.get("k", "")).strip() == "지난 트리거" for r in rows):
+            notes.append("trigger_check와 공부섹터 '지난 트리거' 행이 둘 다 있음: 행을 그대로 쓴다")
+        else:
+            rows.insert(0, {"k": "지난 트리거", "v": trigger_check_text(tc)})
+    return notes
+
+
+def trigger_check_text(tc):
+    head = "{} 트리거".format(_md(tc.get("prev_date"))) if tc.get("prev_date") else "직전 트리거"
+    if tc.get("prev_trigger"):
+        head += "({})".format(tc["prev_trigger"])
+    out = "{}: {}".format(head, tc.get("verdict") or MISSING)
+    if tc.get("evidence"):
+        out += ". {}".format(tc["evidence"])
+    return out
+
+
+# ── 장부 필드 ─────────────────────────────────────────────────────────────
+def calendar_items(s):
+    """calendar_groups(엔터 묶음 제외)에서 결과를 보고할 일정만 뽑는다. ' · '로 묶인 행은 나눈다."""
+    td, out = _target_date(s), []
+    for g in s.get("calendar_groups") or []:
+        if "엔터" in str(g.get("group", "")):
+            continue
+        for r in g.get("rows") or []:
+            if r.get("result") is False:
+                continue
+            d = _cal_date(r.get("d"), td)
+            txt = str(r.get("t", ""))
+            if not d or not txt or any(w in txt for w in NO_RESULT_WORDS):
+                continue
+            kst = r.get("kst")
+            if not kst:
+                m = re.search(r"한국시간\s*(\d{1,2}):(\d{2})", txt)
+                kst = "{:02d}:{}".format(int(m.group(1)), m.group(2)) if m else None
+            for part in [p.strip() for p in re.split(r"\s·\s", txt) if p.strip()]:
+                it = {"date": d.isoformat(), "event": _cut(part, 80)}
+                if kst:
+                    it["kst"] = kst
+                out.append(it)
+    return out[:LEDGER_CAL_MAX]
+
+
+def trigger_of(s):
+    t = s.get("trigger")
+    if isinstance(t, dict) and t.get("text"):
+        out = {"text": _cut(t["text"], 300)}
+        for k in ("due", "metric", "threshold"):
+            if t.get(k):
+                out[k] = t[k]
+        return out
+    if isinstance(t, str) and t.strip():
+        return {"text": _cut(t, 300)}
+    for r in (s.get("deep_dive") or {}).get("rows") or []:     # 예전 슬롯: 공부섹터 '트리거' 행
+        if str(r.get("k", "")).strip() == "트리거" and str(r.get("v", "")).strip():
+            return {"text": _cut(r["v"], 300)}
+    return None
+
+
+def key_catalysts_of(s):
+    kc = [_cut(x) for x in _as_list(s.get("key_catalysts")) if str(x).strip()]
+    if not kc:
+        for c in _as_list(s.get("catalysts")):
+            if isinstance(c, dict) and not _is_unconfirmed(c) and str(c.get("cause") or "").strip():
+                kc.append(_cut("{}: {}".format(c.get("target", ""), c["cause"])))
+    return kc[:3]
+
+
+def flows_of(s):
+    if s.get("market") != "kr":
+        return None
+    out = {}
+    for lab in FLOW_LABELS:
+        t = _find(s.get("tiles"), lab)
+        if t and t.get("chg") is not None and not is_blank(t):
+            out[lab] = float(t["chg"])
+    fi = s.get("flow_insight") if isinstance(s.get("flow_insight"), dict) else {}
+    kq = fi.get("kosdaq") if isinstance(fi.get("kosdaq"), dict) else None
+    if kq:
+        out["코스닥"] = {k: float(v) for k, v in kq.items() if k in FLOW_LABELS and v is not None}
+    return out or None
+
+
+def content_ledger_fields(s):
+    e = {}
+    t = trigger_of(s)
+    if t:
+        e["trigger"] = t
+    cal = calendar_items(s)
+    if cal:
+        e["calendar"] = cal
+    kc = key_catalysts_of(s)
+    if kc:
+        e["key_catalysts"] = kc
+    fl = flows_of(s)
+    if fl:
+        e["flows"] = fl
+    return e
+
+
+# ── 검사 ─────────────────────────────────────────────────────────────────
+def _done(item, market, td):
+    """그 일정이 이번 회차 작성 시점에 이미 발표됐는가(한국시간 날짜 기준).
+
+    미국 메일(대상일 D, D+1 08:00 발송): D 이하 전부, D+1은 한국시간 07:30 이전만.
+    국내 메일(대상일 D, D 16:30 발송): D 미만 전부. D 당일은 한국시간 16:00 이전이면 끝난 것이고,
+    시각이 없으면 해외(미국·유럽) 일정은 아직, 국내·아시아 일정은 끝난 것으로 본다.
+    """
+    d = _cal_date(item.get("date"), td)
+    if not d or not td:
+        return False
+    kst = str(item.get("kst") or "")
+    if market == "us":
+        return d <= td or (d == td + timedelta(days=1) and kst != "" and kst <= "07:30")
+    if d == td and kst == "":
+        return not OVERSEAS_EVENT_RE.search(str(item.get("event") or ""))
+    return d < td or (d == td and kst <= "16:00")
+
+
+def _overlap(a, b):
+    """강한 낱말이 하나라도 겹치는가. 한글은 앞부분이 같으면 같은 말로 본다(수출 ↔ 수출입)."""
+    for x in a:
+        for y in b:
+            if x.lower() == y.lower() or (len(x) >= 2 and len(y) >= 2 and (x.startswith(y) or y.startswith(x))):
+                return True
+    return False
+
+
+def _reported(item, rows, td):
+    want = _strong_tokens(item.get("event"))
+    d = _cal_date(item.get("date"), td)
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        rd = _cal_date(r.get("sched_date"), td) if r.get("sched_date") else None
+        if rd and d and rd != d:
+            continue
+        if _overlap(want, _strong_tokens("{} {}".format(r.get("event") or "", r.get("item") or ""))):
+            return True
+    return False
+
+
+def _listed_today(item, s, td):
+    want, d = _strong_tokens(item.get("event")), _cal_date(item.get("date"), td)
+    for r in calendar_rows(s):
+        if _cal_date(r.get("d"), td) == d and _overlap(want, _strong_tokens(r.get("t"))):
+            return True
+    return False
+
+
+def cause_targets(s):
+    """원인이 필요한 대상: [(이름, 등락, 승격 대상 여부)]. 지수 + 종목 상위 3."""
+    out = []
+    for t in s.get("tiles") or []:
+        lab, chg = str(t.get("label", "")), t.get("chg")
+        if lab in CAUSE_INDEX and chg is not None and abs(float(chg)) >= CAUSE_INDEX_PCT:
+            out.append((lab, float(chg), True))
+    stocks, seen = [], set()
+    spec = s.get("movers") or {}
+    head = spec.get("head") or []
+    if head and "업종" not in str(head[0][0]):          # 국내 movers는 업종 표다
+        for r in spec.get("rows") or []:
+            for i in range(len(r) - 1):
+                name, c = r[i], r[i + 1]
+                if isinstance(name, str) and isinstance(c, dict) and c.get("chg") is not None \
+                        and abs(float(c["chg"])) >= CAUSE_STOCK_PCT and name not in seen:
+                    seen.add(name)
+                    stocks.append((name, float(c["chg"]), True))
+    # 본문 '종목명(±n.nn%)' — 표에 없는 종목(국내 시총상위 급등락 등). 글자 맞춤이라 승격하지 않는다.
+    skip = {_norm(x) for x in CAUSE_INDEX} | {_norm(a) for v in CAUSE_INDEX.values() for a in v}
+    sect = [_norm(re.sub(r"^(코스피|코스닥)\s", "", str(x.get("name", "")))) for x in s.get("sectors") or []]
+    sect += [_norm(r[0]) for r in (spec.get("rows") or []) if r and isinstance(r[0], str)]
+    text = " ".join([s.get("headline", ""), " ".join(s.get("key_points") or []), s.get("summary_prose", "")])
+    for m in re.finditer(r"(?:^|[\s,·(])([가-힣A-Za-z][가-힣A-Za-z0-9&.\-]{1,19})\s?\(([+-]?\d{1,2}(?:\.\d+)?)%\)", text):
+        name, chg = m.group(1), float(m.group(2))
+        n = _norm(name)
+        if abs(chg) < CAUSE_STOCK_PCT or abs(chg) > 30 or n in skip or name in seen \
+                or any(n in x for x in sect if x):
+            continue
+        seen.add(name)
+        stocks.append((name, chg, False))
+    stocks.sort(key=lambda x: -abs(x[1]))
+    return out + stocks[:CAUSE_STOCK_TOP]
+
+
+def _cat_match(name, cats):
+    n = _norm(name)
+    names = (n,) + tuple(_norm(a) for a in CAUSE_INDEX.get(name, ()))
+    for c in cats:
+        t = _norm(c.get("target"))
+        if t and any(x and (x == t or x in t or t in x) for x in names):
+            return c
+    return None
+
+
+def content_checks(s, led, cross):
+    """반환: [(승격 대상 여부, 문장)]. 슬롯이 없을 때도 '빠진 것'을 알린다."""
+    out, td, mkt = [], _target_date(s), s.get("market")
+
+    # 1) 큰 등락 원인
+    cats = [c for c in _as_list(s.get("catalysts")) if isinstance(c, dict)]
+    for name, chg, esc in cause_targets(s):
+        if not _cat_match(name, cats):
+            out.append((esc, "원인 없음: {} {:+.2f}% → catalysts에 원인·출처 또는 '{}'".format(
+                name, chg, UNCONFIRMED_CAUSE)))
+    for c in cats:
+        tgt = c.get("target") or "?"
+        if _is_unconfirmed(c):
+            continue
+        if not str(c.get("cause") or "").strip():
+            out.append((True, "원인 칸 빔: {} → 원인 문장 또는 '{}'".format(tgt, UNCONFIRMED_CAUSE)))
+            continue
+        if not str(c.get("source") or "").strip() and not str(c.get("url") or "").strip():
+            out.append((True, "원인 출처 없음: {} → 매체·날짜를 적을 것".format(tgt)))
+        if c.get("url") and not _cause_host_ok(c["url"]):
+            out.append((True, "원인 출처 목록 밖({}): {}".format(_domain(c["url"]), tgt)))
+
+    prev = prev_entry(led, s) if led else None
+    if prev and td and (td - _entry_date(prev)).days > LEDGER_MAX_GAP_DAYS:
+        prev = None
+    ptd = _entry_date(prev) if prev else None
+
+    # 2) 지난 트리거
+    tc = s.get("trigger_check")
+    has_row = any(str(r.get("k", "")).strip() == "지난 트리거"
+                  for r in (s.get("deep_dive") or {}).get("rows") or [])
+    if isinstance(tc, dict) and tc and str(tc.get("verdict") or "").strip() not in TRIGGER_VERDICTS:
+        out.append((True, "지난 트리거 판정 '{}'은 충족·미충족·이월·판정 불가 중 하나여야 함".format(
+            tc.get("verdict") or "")))
+    if prev and prev.get("trigger"):
+        ptxt = str(prev["trigger"].get("text", ""))
+        if not (isinstance(tc, dict) and tc) and not has_row:
+            out.append((True, "지난 트리거 판정 없음: 직전 회차({}) 트리거 '{}' → trigger_check".format(
+                prev.get("date"), _cut(ptxt, 50))))
+        elif isinstance(tc, dict) and str(tc.get("verdict") or "").strip() == "이월":
+            now = trigger_of(s)
+            lost = sorted(set(re.findall(r"[A-Z]{2,}", ptxt)) - set(re.findall(r"[A-Z]{2,}", (now or {}).get("text", ""))))
+            if lost:
+                out.append((False, "이월한 트리거의 핵심어 {}가 오늘 트리거에서 빠짐: 바꾼 이유를 한 구절 쓸 것".format(
+                    ", ".join(lost))))
+
+    # 3) 어제 일정 결과 (같은 시장 직전 회차 + 반대편 최근 회차의 일정)
+    srcs = [prev] if prev else []
+    if cross and td:
+        others = [e for e in cross.get("entries", []) if e.get("market") not in (None, mkt) and _entry_date(e)
+                  and (_entry_date(e) <= td if mkt == "us" else _entry_date(e) < td)
+                  and (td - _entry_date(e)).days <= 4]
+        if others:
+            srcs.append(max(others, key=_entry_date))
+    due, seen_ev = [], set()
+    for e in srcs:
+        for it in e.get("calendar") or []:
+            key = (it.get("date"), _norm(it.get("event")))
+            if key in seen_ev:
+                continue
+            seen_ev.add(key)
+            if _done(it, mkt, td) and not (ptd and _done(it, mkt, ptd)):
+                due.append((e, it))
+    rows = _as_list(s.get("yesterday_results")) + _as_list(s.get("surprise"))
+    for e, it in due:
+        if not _reported(it, rows, td):
+            out.append((True, "어제 일정 결과 없음: {} {} ({} {} 일정) → yesterday_results에 실제·예상 또는 '{}'".format(
+                _md(it.get("date")), it.get("event"), "미국" if e.get("market") == "us" else "국내",
+                _md(e.get("date")), UNCONFIRMED_RESULT)))
+    for r in _as_list(s.get("yesterday_results")):
+        if not isinstance(r, dict):
+            continue
+        if _blank(r.get("actual")) and str(r.get("verdict") or "").strip() not in (UNCONFIRMED_RESULT, "연기", "취소"):
+            out.append((True, "어제 일정 결과 실제치 빔: {} → 값 또는 '{}'".format(r.get("event"), UNCONFIRMED_RESULT)))
+        elif not _blank(r.get("actual")) and not str(r.get("source") or "").strip():
+            out.append((True, "어제 일정 결과 출처 없음: {}".format(r.get("event"))))
+    for r in _as_list(s.get("surprise")):
+        if isinstance(r, dict) and not _blank(r.get("actual")) and str(r.get("actual")).strip() != "발표 전" \
+                and not str(r.get("source") or "").strip():
+            out.append((True, "예상 대비 결과 출처 없음: {}".format(r.get("item"))))
+
+    # 4) 직전 회차 일정 중 아직 안 온 항목이 오늘 일정에서 빠짐 (글자 맞춤 → 승격 안 함)
+    if prev:
+        for it in prev.get("calendar") or []:
+            if not _done(it, mkt, td) and not _listed_today(it, s, td):
+                out.append((False, "일정 누락: {} {} (직전 회차 {} 일정) → 오늘 일정에 없음, 발표 기관 일정으로 다시 확인".format(
+                    _md(it.get("date")), it.get("event"), _md(prev.get("date")))))
+
+    # 5) 반대편 메일 재료 인계 (승격 안 함)
+    if cross and td and not s.get("carry_in"):
+        others = [e for e in cross.get("entries", []) if e.get("market") not in (None, mkt) and _entry_date(e)
+                  and (_entry_date(e) <= td if mkt == "us" else _entry_date(e) < td)
+                  and (td - _entry_date(e)).days <= 4 and e.get("key_catalysts")]
+        if others:
+            o = max(others, key=_entry_date)
+            out.append((False, "인계 재료 미기재: {} {} 메일 핵심 재료 '{}' → carry_in에 오늘 상태를 쓸 것".format(
+                "미국" if o.get("market") == "us" else "국내", _md(o.get("date")), _cut(o["key_catalysts"][0], 40))))
+    return out
+
+
+def flow_calc(s, led):
+    """국내 수급 산술(집중도·받아낸 주체·연속 회차). flow_insight 슬롯이 있을 때만 문장을 만든다.
+
+    반환: (문장 또는 "", notes, findings)
+    """
+    if s.get("market") != "kr" or "flow_insight" not in s:
+        return "", [], []
+    fi = s.get("flow_insight") if isinstance(s.get("flow_insight"), dict) else {}
+    vals = {}
+    for lab in FLOW_LABELS:
+        t = _find(s.get("tiles"), lab)
+        if t and t.get("chg") is not None and not is_blank(t):
+            vals[lab] = float(t["chg"])
+    f = vals.get("외국인")
+    if not f:
+        return "", ["수급 산술 건너뜀: 외국인 금액 없음"], []
+    side = "순매도" if f < 0 else "순매수"
+    parts, notes, finds = [], [], []
+    conc = fi.get("concentration") if isinstance(fi.get("concentration"), dict) else None
+    if conc and conc.get("foreign") is not None and float(conc["foreign"]) * f > 0:
+        share = float(conc["foreign"]) / f * 100
+        parts.append("외국인 코스피 {} {:,.0f}억원 중 {:.1f}%가 {}({:+,.0f}억원)".format(
+            side, abs(f), share, conc.get("sector", "?"), float(conc["foreign"])))
+    opp = [(k, v) for k, v in vals.items() if k != "외국인" and v * f < 0]
+    if opp:
+        k, v = max(opp, key=lambda x: abs(x[1]))
+        parts.append("반대편 {} {:+,.0f}억원(외국인 {}의 {:.1f}%)".format(k, v, side, abs(v) / abs(f) * 100))
+    kq = fi.get("kosdaq") if isinstance(fi.get("kosdaq"), dict) else {}
+    kq = {k: float(v) for k, v in kq.items() if k in FLOW_LABELS and v is not None}
+    if kq:
+        sells = [k for k in FLOW_LABELS if kq.get(k, 0) < 0]
+        buys = [k for k in FLOW_LABELS if kq.get(k, 0) > 0]
+        grp = sells if len(sells) >= 2 else buys if len(buys) >= 2 else []
+        if grp:
+            parts.append("코스닥은 {}이 함께 {}({})".format(
+                "·".join(grp), "순매도" if grp is sells else "순매수",
+                ", ".join("{} {:+,.0f}억원".format(k, kq[k]) for k in grp)))
+    # 연속 회차·누적: 장부의 국내 회차 flows로 센다
+    td, streak, cum, stop = _target_date(s), 1, f, "장부 끝"
+    if led and td:
+        hist = sorted([e for e in led.get("entries", []) if e.get("market") == "kr"
+                       and _entry_date(e) and _entry_date(e) < td], key=_entry_date, reverse=True)
+        for e in hist:
+            pf = (e.get("flows") or {}).get("외국인")
+            if pf is None:
+                stop = "장부 기록 없음"
+                break
+            if pf * f <= 0:
+                stop = "방향 전환"
+                break
+            streak, cum = streak + 1, cum + float(pf)
+        if streak >= 2:
+            parts.append("외국인 {}회차 연속 코스피 {}(누적 {:+,.0f}억원{})".format(
+                streak, side, cum, ", 장부 기준" if stop != "방향 전환" else ""))
+        elif stop == "방향 전환":
+            parts.append("외국인 코스피 {} 전환(직전 회차와 반대)".format(side))
+        text = "\n".join(_prose_parts(s) + [str(s.get("flow_footnote", ""))])
+        for m in re.finditer(r"외국인[^\n。]{0,40}?(\d+)\s*회차\s*연속", text):
+            if int(m.group(1)) != streak:
+                finds.append((False, "본문 외국인 {}회차 연속이 장부 계산 {}회차와 다름".format(m.group(1), streak)))
+    if not parts:
+        return "", notes, finds
+    line = "수급 산술: " + " · ".join(parts)
+    notes.append(line + " (본문에는 이 값을 옮겨 쓴다)")
+    return line, notes, finds
+
+
+def content_ctx(s, flow_line):
+    """새 블록 템플릿 컨텍스트. 슬롯이 없으면 IF_* 가 모두 False다."""
+    ctx = {}
+    yr = [r for r in _as_list(s.get("yesterday_results")) if isinstance(r, dict)]
+    spec = {"head": [["항목", "left"], ["실제", "right"], ["예상", "right"], ["직전", "right"],
+                     ["판정", "left"], ["출처", "left"]],
+            "rows": [[(("{} ".format(_md(r["sched_date"])) if r.get("sched_date") and not str(r.get("event", "")).startswith(_md(r["sched_date"])) else "") + str(r.get("event", ""))),
+                      {"t": None} if _blank(r.get("actual")) else str(r["actual"]),
+                      "미확인" if _blank(r.get("expected")) else str(r["expected"]),
+                      "-" if _blank(r.get("prior")) else str(r["prior"]),
+                      r.get("_verdict") or r.get("verdict") or "",
+                      str(r.get("source") or "")] for r in yr]}
+    ctx["YR_HEAD"], ctx["YR_ROWS"] = table(spec)
+    ctx["IF_YR"] = bool(yr)
+
+    sp = [r for r in _as_list(s.get("surprise")) if isinstance(r, dict)]
+    spec = {"head": [["항목", "left"], ["실제", "right"], ["예상", "right"], ["직전", "right"],
+                     ["판정", "left"], ["출처", "left"]],
+            "rows": [[str(r.get("item", "")),
+                      {"t": None} if _blank(r.get("actual")) else str(r["actual"]),
+                      "미확인" if _blank(r.get("expected")) else str(r["expected"]),
+                      "-" if _blank(r.get("prior")) else str(r["prior"]),
+                      r.get("_verdict") or r.get("verdict") or "",
+                      str(r.get("source") or "")] for r in sp]}
+    ctx["SURP_HEAD"], ctx["SURP_ROWS"] = table(spec)
+    ctx["IF_SURP"] = bool(sp)
+    ctx["SURP_FOOTNOTE"] = s.get("surprise_footnote") or (
+        "판정은 실제÷예상으로 계산: EPS ±2%, 매출 ±0.5%, %단위 지표 ±0.1%p 안이면 부합. 예상이 없으면 판정 불가.")
+
+    cats = [c for c in _as_list(s.get("catalysts")) if isinstance(c, dict)]
+    spec = {"head": [["대상", "left"], ["등락", "right"], ["원인 · 출처", "left"]],
+            "rows": [[str(c.get("target", "")),
+                      {"chg": float(c["chg"])} if c.get("chg") is not None else "",
+                      cause_text(c)] for c in cats]}
+    ctx["CAUSE_HEAD"], ctx["CAUSE_ROWS"] = table(spec)
+    ctx["IF_CAUSES"] = bool(cats)
+
+    ci = [carry_text(c) for c in _as_list(s.get("carry_in")) if isinstance(c, dict) and (c.get("item") or c.get("status_now"))]
+    ctx["CARRY"] = [{"TEXT": t} for t in ci]
+    ctx["IF_CARRY"] = bool(ci)
+
+    ctx["FLOW_CALC"], ctx["IF_FLOW_CALC"] = flow_line, bool(flow_line)
+    return ctx
+
+
+def cause_text(c):
+    if _is_unconfirmed(c):
+        out = UNCONFIRMED_CAUSE
+        if c.get("sector_cause"):
+            out += " · 업종 공통 재료({})".format(c["sector_cause"])
+        return out
+    out = str(c.get("cause") or MISSING)
+    if c.get("source"):
+        out += " ({})".format(c["source"])
+    return out
+
+
+def carry_text(c):
+    frm = str(c.get("from") or "")
+    m = re.match(r"(us|kr)\s+(\d{4}-\d{2}-\d{2})", frm)
+    if m:
+        frm = "{} {}".format("미국" if m.group(1) == "us" else "국내", _md(m.group(2)))
+    out = "인계 재료{}: {}".format("({})".format(frm) if frm else "", c.get("item") or "")
+    if c.get("status_now"):
+        out += " → 지금: {}".format(c["status_now"])
+    return out
+
+
+def split_content(findings):
+    """CONTENT_GATE에 따라 (blocks, warns)로 나눈다."""
+    blocks, warns = [], []
+    for esc, msg in findings:
+        line = "[내용] " + msg
+        (blocks if (CONTENT_GATE == "block" and esc) else warns).append(line)
+    return list(dict.fromkeys(blocks)), list(dict.fromkeys(warns))
 
 
 SECTOR_MARKETS = (("코스피", "코스피 업종"), ("코스닥", "코스닥 업종"))
@@ -967,6 +1603,7 @@ def build(s, led=None, cross=None):
     dropped = drop_upside_less_rows(s)      # C-1: 현재가 없는 컨센서스 행 제외
     if dropped:
         notes.append("컨센서스 행 제외(현재가 미확보): {}".format(", ".join(dropped)))
+    notes += prepare_content(s)             # B안: 판정 계산, 지난 트리거 행
 
     ctx.update({
         "REPORT_KIND": "미국장" if market == "us" else "국내장",
@@ -1043,9 +1680,14 @@ def build(s, led=None, cross=None):
     ctx["DEEP_PROSE"] = dd.get("prose", "")
     ctx["DEEP_ROWS"] = [{"K": r.get("k", ""), "V": r.get("v", "")} for r in (dd.get("rows") or [])]
 
+    flow_line, f_notes, f_finds = flow_calc(s, led)        # B안: 국내 수급 산술
+    notes += f_notes
+    ctx.update(content_ctx(s, flow_line))
+
     status, blocks, warns = gate(s)
-    blocks = l_blocks + blocks
-    warns = l_warns + warns + flow_checks(s)
+    c_blocks, c_warns = split_content(content_checks(s, led, cross) + f_finds)   # B안: [내용] 검사
+    blocks = l_blocks + blocks + c_blocks
+    warns = l_warns + warns + flow_checks(s) + c_warns
     status = "PASS" if not blocks else "HOLD"
     ctx["IF_MISSING"] = count_missing(s) > 0
     ctx["FOOTER_STATUS"] = clean_footer(s.get("footer_status", ""))   # 게이트 결과는 표준출력에만
@@ -1068,8 +1710,15 @@ def plain(s, ctx):
     add("── 1. 마감 요약 ──")
     for i, k in enumerate(s.get("key_points") or []):
         add("{}. {}".format(i + 1, k))
+    if ctx.get("IF_YR"):                     # B안: 어제 일정 결과
+        add("")
+        add("[어제 일정 결과]")
+        for r in ctx["YR_ROWS"]:
+            add(plain_result_row(r))
     add("")
     add(s.get("summary_prose", ""))
+    for c in ctx.get("CARRY") or []:          # B안: 인계 재료
+        add(c["TEXT"])
     if s.get("aux"):
         add("")
         parts = []
@@ -1084,6 +1733,12 @@ def plain(s, ctx):
             add("[{}]".format(g["GROUP"]))
         for x in g["SECTORS"]:
             add("{}  {} {}".format(x["NAME"], x["CHG"], x["RAW"]).rstrip())
+    if ctx.get("IF_CAUSES"):                 # B안: 큰 등락 원인
+        add("")
+        add("[큰 등락 원인]")
+        for r in ctx["CAUSE_ROWS"]:
+            c = [x["TEXT"] for x in r["CELLS"]]
+            add("{} {}: {}".format(c[0], c[1], c[2]).replace("  ", " "))
     if s.get("sector_note"):
         add("")
         add(s["sector_note"])
@@ -1091,11 +1746,18 @@ def plain(s, ctx):
     add("── 3. 매크로 · 컨센서스 ──")
     for r in (s.get("macro_rows") or []):
         add("{}: {}".format(r.get("k", ""), r.get("v", "")))
+    if ctx.get("IF_SURP"):                   # B안: 예상 대비 결과
+        add("")
+        add("[예상 대비 결과]")
+        for r in ctx["SURP_ROWS"]:
+            add(plain_result_row(r))
     if s.get("cons_note"):
         add("")
         add(s["cons_note"])
     add("")
     add("── 4. {} ──".format(s.get("section4_title", "")))
+    if ctx.get("IF_FLOW_CALC"):              # B안: 수급 산술
+        add(ctx["FLOW_CALC"])
     for r in (s.get("map_rows") or []):
         add("{} → {} [{}]".format(r.get("a", ""), r.get("b", ""), r.get("dir", "중립")))
     add("")
@@ -1117,6 +1779,16 @@ def plain(s, ctx):
         add(ctx["FOOTER_STATUS"])
     add("투자 판단의 참고 자료이며 투자 권유가 아닙니다.")
     return "\n".join(L)
+
+
+def plain_result_row(r):
+    c = [x["TEXT"] for x in r["CELLS"]]
+    out = "- {}: 실제 {} · 예상 {} · 직전 {}".format(c[0], c[1], c[2], c[3])
+    if c[4]:
+        out += " · {}".format(c[4])
+    if c[5]:
+        out += " ({})".format(c[5])
+    return out
 
 
 TEMPLATE = r"""<!doctype html>
@@ -1205,8 +1877,20 @@ TEMPLATE = r"""<!doctype html>
     </tr></table>
     {{/KEY_POINTS}}
   </td></tr>
-</table>
-<p style="margin:0 0 10px 0; font-size:14.5px; line-height:1.75; text-align:justify;">{{SUMMARY_PROSE}}</p>
+</table>{{#IF_YR}}
+<div style="font-size:12.5px; font-weight:700; color:{{BAND}}; margin:6px 0 2px;">어제 일정 결과</div>
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse; font-size:12.5px; margin-bottom:10px;">
+  <tr bgcolor="{{BAND_TINT}}" style="background-color:{{BAND_TINT}};">
+    {{#YR_HEAD}}<th align="{{ALIGN}}" bgcolor="{{BAND_TINT}}" style="background-color:{{BAND_TINT}}; padding:6px 8px; color:{{BAND}}; font-weight:700;">{{TEXT}}</th>{{/YR_HEAD}}
+  </tr>
+  {{#YR_ROWS}}
+  <tr>
+    {{#CELLS}}<td align="{{ALIGN}}" style="padding:4px 8px; color:{{COLOR}}; border-bottom:1px solid #e3e6ea;">{{TEXT}}</td>{{/CELLS}}
+  </tr>
+  {{/YR_ROWS}}
+</table>{{/IF_YR}}
+<p style="margin:0 0 10px 0; font-size:14.5px; line-height:1.75; text-align:justify;">{{SUMMARY_PROSE}}</p>{{#IF_CARRY}}
+{{#CARRY}}<div style="font-size:11.5px; color:#6b6963; margin-bottom:6px;">{{TEXT}}</div>{{/CARRY}}{{/IF_CARRY}}
 {{#IF_AUX}}
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="table-layout:fixed; border-top:1px solid #d5dbe2; border-bottom:1px solid #d5dbe2; font-size:12.5px; margin-bottom:6px;">
   <tr>
@@ -1247,7 +1931,18 @@ TEMPLATE = r"""<!doctype html>
   </tr>
   {{/MOVERS_ROWS}}
 </table>
-<p style="margin:0 0 22px 0; font-size:13.5px; line-height:1.7; color:#3d3b37;">{{SECTOR_NOTE}}</p>
+{{#IF_CAUSES}}<div style="font-size:12.5px; font-weight:700; color:{{BAND}}; margin:6px 0 2px;">큰 등락 원인</div>
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse; font-size:13.5px; margin-bottom:10px;">
+  <tr bgcolor="{{BAND_TINT}}" style="background-color:{{BAND_TINT}};">
+    {{#CAUSE_HEAD}}<th align="{{ALIGN}}" bgcolor="{{BAND_TINT}}" style="background-color:{{BAND_TINT}}; padding:6px 8px; color:{{BAND}}; font-weight:700;">{{TEXT}}</th>{{/CAUSE_HEAD}}
+  </tr>
+  {{#CAUSE_ROWS}}
+  <tr>
+    {{#CELLS}}<td align="{{ALIGN}}" style="padding:4px 8px; color:{{COLOR}}; border-bottom:1px solid #e3e6ea;">{{TEXT}}</td>{{/CELLS}}
+  </tr>
+  {{/CAUSE_ROWS}}
+</table>
+{{/IF_CAUSES}}<p style="margin:0 0 22px 0; font-size:13.5px; line-height:1.7; color:#3d3b37;">{{SECTOR_NOTE}}</p>
 
 <!-- ===== 3. 매크로·컨센서스 ===== -->
 <div style="font-size:15.5px; font-weight:700; color:{{BAND}}; border-bottom:2px solid {{BAND}}; padding-bottom:4px; margin-bottom:10px;">3. 매크로 · 컨센서스</div>
@@ -1274,7 +1969,19 @@ TEMPLATE = r"""<!doctype html>
   </tr>
   {{/MACRO_ROWS}}
 </table>
-{{#IF_CONS}}
+{{#IF_SURP}}<div style="font-size:12.5px; font-weight:700; color:{{BAND}}; margin:6px 0 2px;">예상 대비 결과</div>
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse; font-size:12.5px; margin-bottom:6px;">
+  <tr bgcolor="{{BAND_TINT}}" style="background-color:{{BAND_TINT}};">
+    {{#SURP_HEAD}}<th align="{{ALIGN}}" bgcolor="{{BAND_TINT}}" style="background-color:{{BAND_TINT}}; padding:6px 8px; color:{{BAND}}; font-weight:700;">{{TEXT}}</th>{{/SURP_HEAD}}
+  </tr>
+  {{#SURP_ROWS}}
+  <tr>
+    {{#CELLS}}<td align="{{ALIGN}}" style="padding:4px 8px; color:{{COLOR}}; border-bottom:1px solid #e3e6ea;">{{TEXT}}</td>{{/CELLS}}
+  </tr>
+  {{/SURP_ROWS}}
+</table>
+<div style="font-size:11.5px; color:#6b6963; margin-bottom:10px;">{{SURP_FOOTNOTE}}</div>
+{{/IF_SURP}}{{#IF_CONS}}
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse; font-size:12.5px; margin-bottom:6px;">
   <tr bgcolor="{{BAND_TINT}}" style="background-color:{{BAND_TINT}};">
     {{#CONS_HEAD}}<th align="{{ALIGN}}" bgcolor="{{BAND_TINT}}" style="background-color:{{BAND_TINT}}; padding:6px 8px; color:{{BAND}}; font-weight:700;">{{TEXT}}</th>{{/CONS_HEAD}}
@@ -1318,7 +2025,8 @@ TEMPLATE = r"""<!doctype html>
   {{/FLOW_ROWS}}
 </table>
 <div style="font-size:11.5px; color:#6b6963; margin-bottom:10px;">{{FLOW_FOOTNOTE}}</div>
-{{/IF_S4_FLOW}}
+{{/IF_S4_FLOW}}{{#IF_FLOW_CALC}}
+<p style="margin:0 0 10px 0; font-size:13.5px; line-height:1.7; color:#3d3b37;">{{FLOW_CALC}}</p>{{/IF_FLOW_CALC}}
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse; font-size:13.5px; margin-bottom:6px;">
   <tr bgcolor="{{BAND_TINT}}" style="background-color:{{BAND_TINT}};">
     <th align="left" width="165" bgcolor="{{BAND_TINT}}" style="background-color:{{BAND_TINT}}; padding:6px 8px; color:{{BAND}}; font-weight:700;">{{MAP_HEAD_1}}</th>
@@ -1437,7 +2145,7 @@ def main():
     print("WROTE: {}/body.html {} bytes, {}/body.txt {} bytes".format(
         outdir, len(body_html.encode("utf-8")), outdir, len(body_txt.encode("utf-8"))))
     if slots.get("date"):
-        write_ledger(led, slots, os.path.join(outdir, "ledger.json"))
+        write_ledger(led, slots, os.path.join(outdir, "ledger.json"), warns)
         print("LEDGER: {}/ledger.json No.{} (초안을 만든 뒤에만 장부를 올릴 것)".format(
             outdir, slots.get("issue_no") or "-"))
     if status == "HOLD":
