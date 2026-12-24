@@ -866,6 +866,95 @@ def flow_checks(s):
     return warns
 
 
+# ── 수급 시점 표기 (2026-12-24 가안) ──────────────────────────────────
+# 국내 메일 수급 3칸은 16:10 잠정치이고, 다음 날 아침 미국 메일의 '외국인 순매수 (전일 코스피)'는
+# 장 마감 후 다시 갱신된 확정치다. 두 메일이 같은 날 수급을 다른 값으로 싣는 일이 생기므로
+#   - 국내 타일 아랫줄에 '잠정', 수급표 각주에 기준 시각을 붙이고
+#   - 미국 타일 아랫줄에 '확정'을 붙이고, 장부의 같은 날 국내 회차 외국인 값과 다르면
+#     섹션 4 각주 한 줄과 NOTE를 코드가 만든다(LLM은 쓰지 않는다).
+# 국내 회차의 시트 갱신시각(flow_asof)은 장부 flows_asof에, 미국 회차의 확정치는 kr_flow_final에 남긴다.
+FLOW_TAG_KR, FLOW_TAG_US = "잠정", "확정"
+
+
+def flow_asof_hm(s):
+    """flow_asof('2026-12-24 16:10 KST', '16:10' 등)에서 HH:MM만 뽑는다."""
+    m = re.search(r"(?<!\d)(\d{1,2}):(\d{2})(?!\d)", str(s.get("flow_asof") or ""))
+    if not m or int(m.group(1)) > 23:
+        return None
+    return "{:02d}:{}".format(int(m.group(1)), m.group(2))
+
+
+def _tag_sub(t, tag):
+    sub = str(t.get("sub") or "")
+    if not sub or tag in sub:
+        return False
+    t["sub"] = "{} · {}".format(sub, tag)
+    return True
+
+
+def us_flow_tile(s):
+    """미국 메일 섹션 4의 '외국인 순매수 (전일 코스피)' 타일(값이 있을 때만)."""
+    if s.get("market", "us") != "us":
+        return None
+    for t in s.get("s4_tiles") or []:
+        if "외국인" in str(t.get("label", "")) and not is_blank(t) and num(t.get("chg")) is not None:
+            return t
+    return None
+
+
+def _krw(v):
+    return "{:+,.0f}억원".format(v)
+
+
+def apply_flow_basis(s, led, cross):
+    """수급 타일에 잠정·확정을 붙이고, 미국 회차에서 국내 잠정치와 다르면 각주를 만든다. NOTE 목록을 돌려준다."""
+    notes = []
+    if s.get("market") == "kr":
+        n = sum(1 for lab in FLOW_LABELS
+                if _find(s.get("tiles"), lab) and not is_blank(_find(s.get("tiles"), lab))
+                and _tag_sub(_find(s.get("tiles"), lab), FLOW_TAG_KR))
+        if not n:
+            return notes
+        hm = flow_asof_hm(s)
+        line = ("수급 금액은 {} 기준 잠정치다. 장 마감 후 확정치는 다음 날 아침 미국장 마감 메일에 싣는다."
+                .format(hm) if hm else
+                "수급 금액은 장 마감 직후 잠정치다. 장 마감 후 확정치는 다음 날 아침 미국장 마감 메일에 싣는다.")
+        if "잠정치" not in str(s.get("flow_footnote") or ""):
+            s["flow_footnote"] = (str(s.get("flow_footnote") or "").strip() + " " + line).strip()
+        notes.append("수급 타일 {}칸에 '잠정' 표기, 수급표 각주에 기준 시각({})".format(n, hm or "시각 없음"))
+        return notes
+
+    t = us_flow_tile(s)
+    if not t:
+        return notes
+    _tag_sub(t, FLOW_TAG_US)
+    kr = None
+    for L in (cross, led):
+        kr = same_day_entry(L, s, market="kr")
+        if kr:
+            break
+    kv = num(((kr or {}).get("flows") or {}).get("외국인"))
+    if kv is None:
+        notes.append("수급 각주 건너뜀: 장부에 같은 날 국내 회차 외국인 값 없음")
+        return notes
+    uv = float(num(t.get("chg")))
+    if round(kv) == round(uv):
+        notes.append("수급 각주 없음: 국내 잠정치와 확정치 같음({})".format(_krw(uv)))
+        return notes
+    md = _md(kr.get("date")) or str(kr.get("date"))
+    hm = kr.get("flows_asof")
+    prov = "{} 잠정치".format(hm) if hm else "잠정치"
+    flip = ""
+    if kv * uv < 0:
+        flip = ", {}→{}".format("순매도" if kv < 0 else "순매수", "순매수" if uv > 0 else "순매도")
+    line = ("외국인 순매수(전일 코스피)는 장 마감 후 확정치다. {} 국내장 마감 메일에는 {} {}으로 실렸다"
+            "(확정 {}{}).".format(md, prov, _krw(kv), _krw(uv), flip))
+    if "장 마감 후 확정치" not in str(s.get("s4_footnote") or ""):
+        s["s4_footnote"] = (str(s.get("s4_footnote") or "").strip() + " " + line).strip()
+    notes.append("수급 각주: 국내 {} {} -> 확정 {}{}".format(md, _krw(kv), _krw(uv), flip))
+    return notes
+
+
 def ledger_entry(s):
     e = {"market": s.get("market", "us"), "date": s.get("date"),
          "issue_no": s.get("issue_no") or None, "levels": levels_of(s)}
@@ -1208,6 +1297,12 @@ def content_ledger_fields(s):
     fl = flows_of(s)
     if fl:
         e["flows"] = fl
+        hm = flow_asof_hm(s)
+        if hm:
+            e["flows_asof"] = hm                # 가안: 국내 수급 잠정치 기준 시각
+    t = us_flow_tile(s)
+    if t:
+        e["kr_flow_final"] = {"외국인": float(num(t.get("chg")))}   # 가안: 미국 회차가 실은 확정치
     return e
 
 
@@ -1604,6 +1699,7 @@ def build(s, led=None, cross=None):
     if dropped:
         notes.append("컨센서스 행 제외(현재가 미확보): {}".format(", ".join(dropped)))
     notes += prepare_content(s)             # B안: 판정 계산, 지난 트리거 행
+    notes += apply_flow_basis(s, led, cross)   # 가안: 수급 잠정·확정 표기와 각주
 
     ctx.update({
         "REPORT_KIND": "미국장" if market == "us" else "국내장",
