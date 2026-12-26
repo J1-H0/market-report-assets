@@ -1152,6 +1152,9 @@ def _blank(v):
     return v is None or str(v).strip() in ("", MISSING)
 
 
+CAUSE_BASIS_ORIGINAL = "원문"  # catalysts[].basis: "원문" | "검색 요약"
+
+
 def _is_unconfirmed(c):
     return UNCONFIRMED_CAUSE in str(c.get("status") or "") or UNCONFIRMED_CAUSE in str(c.get("cause") or "")
 
@@ -1461,6 +1464,9 @@ def content_checks(s, led, cross):
             out.append((True, "원인 출처 없음: {} → 매체·날짜를 적을 것".format(tgt)))
         if c.get("url") and not _cause_host_ok(c["url"]):
             out.append((True, "원인 출처 목록 밖({}): {}".format(_domain(c["url"]), tgt)))
+        if str(c.get("basis") or "").strip() != CAUSE_BASIS_ORIGINAL:
+            out.append((False, "원인 원문 미확인: {} → 기사·공시 원문을 열어 원인 문장을 확인한 뒤 basis에 '{}'".format(
+                tgt, CAUSE_BASIS_ORIGINAL)))
 
     prev = prev_entry(led, s) if led else None
     if prev and td and (td - _entry_date(prev)).days > LEDGER_MAX_GAP_DAYS:

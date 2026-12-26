@@ -316,6 +316,7 @@ F&G 전일 값, WTI·2s10s 오기, 회차 번호 공란)를 코드가 막는다.
   공시·의회·정부·발표 기관(dart.fss.or.kr, sec.gov, congress.gov, bea.gov, bls.gov, customs.go.kr, bok.or.kr …)
   + 회사 보도자료(investor.·ir.·newsroom. 주소, prnewswire·businesswire·globenewswire) 안이어야 한다.
 - 법안·규제는 현재 단계(발의 / 한 원 통과 / 양원 통과 / 서명 / 시행)를 `cause`에 쓴다.
+- ★`basis`(원문경고판)★: 원인 문장을 본문에서 직접 읽었으면 `"원문"`, 검색 요약·미리보기로만 봤으면 `"검색 요약"`. `"원문"`이 아니면(칸이 없어도) `WARN: [내용] 원인 원문 미확인`. 차단 단계에서도 승격되지 않는다(×).
 - 평문 메일은 표를 싣지 않던 자리라, 원인은 `summary_prose`에도 함께 쓴다(평문에도 이제 `[큰 등락 원인]`이 나온다).
 
 ### `yesterday_results` · `surprise`
@@ -462,6 +463,7 @@ WROTE: ./body.html 36472 bytes, ./body.txt 5447 bytes
 | 원인 없음 | 지수 ±1.5% 이상, `movers` 종목 ±5% 이상(상위 3)인데 `catalysts`에 그 대상이 없음 | ○ |
 | 원인 없음(본문 종목) | 제목·키포인트·요약의 `종목명(±n.nn%)`이 ±5% 이상인데 `catalysts`에 없음 | × (글자 맞춤) |
 | 원인 칸 빔 / 출처 없음 / 출처 목록 밖 | `status`가 '원인 미확인'이 아닌데 `cause`·`source`가 비었거나 `url`이 허용 목록 밖 | ○ |
+| 원인 원문 미확인 | `status`가 '확인'인데 `basis`가 '원문'이 아님(원문경고판) | × |
 | 지난 트리거 판정 없음 | 직전 회차(같은 시장) 장부에 `trigger`가 있는데 `trigger_check`도 '지난 트리거' 행도 없음 | ○ |
 | 트리거 판정 값 | `trigger_check.verdict`가 충족·미충족·이월·판정 불가 밖 | ○ |
 | 이월 트리거 핵심어 | '이월'인데 직전 트리거의 영문 약어(PCE 등)가 오늘 트리거에 없음 | × |
